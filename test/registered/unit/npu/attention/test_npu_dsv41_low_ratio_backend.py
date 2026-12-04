@@ -2712,6 +2712,33 @@ class TestPrefillGraphTailScatter(unittest.TestCase):
             )
 
 
+class TestPrefillGraphTailBreak(unittest.TestCase):
+    """The break brackets the tail; it must not swap the extend batch fields.
+
+    The tail metadata build derives the tail rows from the batch's extend
+    positions, so handing it the swapped 128-row tail tensor empties the
+    gather (the capture warmup regression this guards).
+    """
+
+    def test_enter_break_keeps_the_extend_batch_unchanged(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend.forward_metadata = object()
+        backend.request_window = None
+        backend.request_window_controller = None
+        batch = SimpleNamespace(
+            positions=torch.arange(8), out_cache_loc=torch.arange(8) + 100
+        )
+
+        backend.prefill_graph_enter_late_layer_tail(batch)
+        self.assertEqual(batch.positions.tolist(), list(range(8)))
+        self.assertEqual(batch.out_cache_loc.tolist(), list(range(100, 108)))
+
+        backend.prefill_graph_exit_late_layer_tail(batch)
+        self.assertIsNone(backend.prefill_graph_late_layer_saved)
+        self.assertIsNone(backend.tail_source_kv_layer_id)
+        self.assertEqual(batch.positions.tolist(), list(range(8)))
+
+
 class TestDs41OperatorResolver(unittest.TestCase):
     """The kernel routes retain the compressor wrapper and caching."""
 

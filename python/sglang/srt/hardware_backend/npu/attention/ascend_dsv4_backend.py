@@ -5636,7 +5636,11 @@ class DeepseekV4AscendAttnBackend(
             else out_cache_loc
         )
         scatter_indices = None
-        if self._prefill_graph_tail_bucket_rows is not None:
+        if (
+            self._prefill_graph_tail_bucket_rows is not None
+            # A request window makes the tail run inline, not from the break.
+            and self.request_window is None
+        ):
             scatter_indices = self._prefill_graph_tail_scatter_indices(
                 token_indices, int(self._prefill_graph_tail_bucket_rows)
             )
@@ -5767,15 +5771,27 @@ class DeepseekV4AscendAttnBackend(
         # The restored full metadata carries its own window layout.
         self._activate_request_window()
 
-    # The prefill graph runs the tail switch as eager breaks, like CUDA: they
-    # run at capture and again on every replay (see deepseek_v4.bcg_enter/exit).
+    # The prefill graph runs the tail from one eager break: this pair only
+    # brackets it.  The tail break builds and enters its own metadata from the
+    # pristine batch, so switching here would hand it the swapped tail rows
+    # instead of the full extend it must derive them from.
     def prefill_graph_enter_late_layer_tail(self, forward_batch: ForwardBatch) -> None:
-        self.prefill_graph_late_layer_saved = self.enter_late_layer_tail(forward_batch)
+        self.prefill_graph_late_layer_saved = (
+            self.forward_metadata,
+            forward_batch.positions,
+            forward_batch.out_cache_loc,
+        )
 
     def prefill_graph_exit_late_layer_tail(self, forward_batch: ForwardBatch) -> None:
-        saved = self.prefill_graph_late_layer_saved
+        (
+            self.forward_metadata,
+            forward_batch.positions,
+            forward_batch.out_cache_loc,
+        ) = self.prefill_graph_late_layer_saved
         self.prefill_graph_late_layer_saved = None
-        self.exit_late_layer_tail(saved, forward_batch)
+        self.tail_source_kv_layer_id = None
+        # The restored full metadata carries its own window layout.
+        self._activate_request_window()
 
     def _build_npu_forward_metadata(
         self, forward_batch: ForwardBatch, *, win_floor=None
