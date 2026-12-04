@@ -1767,7 +1767,8 @@ class TestVerifyGraphGuards(unittest.TestCase):
         ctx = SimpleNamespace(
             fm=backend.forward_metadata,
             bs=1,
-            has_compress=False,
+            raw_bs=1,
+            v4=None,
             is_idle_replay=is_idle,
             ragged_layout=None,
             verify_lens=None,
@@ -2316,11 +2317,11 @@ class TestQliKvLens(unittest.TestCase):
         ):
             self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [7])
 
-    def test_verify_prefers_the_final_cpu_mirror(self):
+    def test_verify_prefers_device_final_lengths_to_the_host_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([9], dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([3], dtype=torch.int32),
+            seq_lens_cpu_int=torch.tensor([3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9], dtype=torch.int32),
         )
         batch = SimpleNamespace(
             seq_lens=torch.tensor([6], dtype=torch.int32),
@@ -2353,7 +2354,7 @@ class TestQliKvLens(unittest.TestCase):
 
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
-            seq_lens_cpu_int=torch.tensor([9, 8], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9, 8], dtype=torch.int32),
             kernel_metadata={},
         )
         batch = _verify_batch(

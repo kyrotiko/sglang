@@ -295,7 +295,9 @@ class TestAscendOpsDispatcherContracts(CustomTestCase):
         """CP subgroups cannot supply the row counts for a larger TP group."""
         module = "sglang.srt.layers.moe.token_dispatcher.ascend_ops"
         dispatcher = self._dispatcher_for_quant_mode()
+        dispatcher.moe_ascend_ops_config = AscendOpsConfig(prefill="allgather")
         transport = MoeRowTransport.__new__(MoeRowTransport)
+        transport._dispatcher = dispatcher
         transport.batch = SimpleNamespace(
             attn_cp_metadata=SimpleNamespace(per_rank_actual_token=[2, 2]),
             global_num_tokens_padded_cpu=[5, 3],
