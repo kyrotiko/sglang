@@ -3862,6 +3862,14 @@ class DeepseekV4AscendAttnBackend(
         # late_layer_start and restores the full metadata in exit_late_layer_tail.
         self.tail_forward_metadata: Optional[ForwardMetadata] = None
         self.tail_source_kv_layer_id: Optional[int] = None
+        # Prefill-graph tail: the late layers run from one eager break, so the
+        # switch and the tail rows run on the live batch at every replay.  The
+        # held scatter buffer maps the bucket-sized tail block back into the
+        # extend layout; the captured scatter reads it by address.
+        self.prefill_graph_replay_batch: Optional[ForwardBatch] = None
+        self.prefill_graph_late_layer_saved: Optional[tuple] = None
+        self._prefill_graph_tail_bucket_rows: Optional[int] = None
+        self._bcg_tail_scatter: dict = {}
         # Encoder SWA bounded replay keeps SWA in a per-request row window; the
         # pool creates one only when the feature is resolved on.
         self.request_window = self.token_to_kv_pool.request_window
@@ -5627,6 +5635,11 @@ class DeepseekV4AscendAttnBackend(
             if self.token_to_kv_pool.full_to_swa_index_mapping is not None
             else out_cache_loc
         )
+        scatter_indices = None
+        if self._prefill_graph_tail_bucket_rows is not None:
+            scatter_indices = self._prefill_graph_tail_scatter_indices(
+                token_indices, int(self._prefill_graph_tail_bucket_rows)
+            )
         tail_metadata.late_layer_tail = LateLayerTail(
             token_indices=token_indices,
             positions=positions,
@@ -5634,9 +5647,37 @@ class DeepseekV4AscendAttnBackend(
             extend_seq_lens_cpu=tail_lens_cpu,
             swa_out_cache_loc=swa_out_cache_loc,
             contiguous_start=contiguous_start,
+            scatter_indices=scatter_indices,
         )
         tail_metadata.full_out_cache_loc = out_cache_loc
         return tail_metadata
+
+    def _prefill_graph_tail_scatter_indices(
+        self, token_indices: torch.Tensor, bucket_rows: int
+    ) -> torch.Tensor:
+        """Persistent tail -> extend scatter, refreshed in place every step.
+
+        The prefill graph captures the tail output scatter, so its index buffer
+        must keep one address across a bucket's replays.  Rows past the live
+        tail land on the dummy row past the bucket, which the captured
+        ``[:num_tokens]`` slice drops.
+        """
+        if token_indices.numel() > bucket_rows:
+            raise RuntimeError(
+                "DSV4 tail rows exceed the captured bucket: "
+                f"tail={token_indices.numel()} bucket={bucket_rows}"
+            )
+        scatter = self._bcg_tail_scatter.get(bucket_rows)
+        if scatter is None:
+            scatter = self._bcg_tail_scatter[bucket_rows] = torch.empty(
+                bucket_rows, dtype=torch.int64, device=token_indices.device
+            )
+        live = int(token_indices.numel())
+        if live:
+            scatter[:live].copy_(token_indices[:live].to(torch.int64))
+        if live < bucket_rows:
+            scatter[live:].fill_(bucket_rows)
+        return scatter
 
     @staticmethod
     def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):
@@ -5725,6 +5766,16 @@ class DeepseekV4AscendAttnBackend(
         self.tail_source_kv_layer_id = None
         # The restored full metadata carries its own window layout.
         self._activate_request_window()
+
+    # The prefill graph runs the tail switch as eager breaks, like CUDA: they
+    # run at capture and again on every replay (see deepseek_v4.bcg_enter/exit).
+    def prefill_graph_enter_late_layer_tail(self, forward_batch: ForwardBatch) -> None:
+        self.prefill_graph_late_layer_saved = self.enter_late_layer_tail(forward_batch)
+
+    def prefill_graph_exit_late_layer_tail(self, forward_batch: ForwardBatch) -> None:
+        saved = self.prefill_graph_late_layer_saved
+        self.prefill_graph_late_layer_saved = None
+        self.exit_late_layer_tail(saved, forward_batch)
 
     def _build_npu_forward_metadata(
         self, forward_batch: ForwardBatch, *, win_floor=None
@@ -5917,13 +5968,14 @@ class DeepseekV4AscendAttnBackend(
                 "DSV4 prefill graph does not support TBO; disable "
                 "--enable-two-batch-overlap or --cuda-graph-backend-prefill=breakable."
             )
-        if self._dsv4_has_low_ratio and is_npu_arch35():
-            raise RuntimeError(
-                "The V4.1 A5 FlashMLA prefill gather has data-dependent shapes "
-                "(dedup + segment tables); breakable prefill graphs are not "
-                "supported for it."
-            )
-        self.init_forward_metadata(forward_batch)
+        # The late-layer tail runs from one eager break.  Build its metadata
+        # with the bucket-sized scatter buffer captured into the graph, so the
+        # replay refresh writes the live tail rows into the same addresses.
+        self._prefill_graph_tail_bucket_rows = int(forward_batch.positions.shape[0])
+        try:
+            self.init_forward_metadata(forward_batch)
+        finally:
+            self._prefill_graph_tail_bucket_rows = None
         # allocate() refreshes the eager metadata in place, so this object is
         # also the one the capture forward reads.
         return (
@@ -5952,7 +6004,13 @@ class DeepseekV4AscendAttnBackend(
         # live one.
         if forward_batch.can_run_tbo:
             raise RuntimeError("DSV4 prefill graph does not support TBO")
-        self.init_forward_metadata(forward_batch)
+        # The tail break rebuilds its metadata from this live batch at replay.
+        self.prefill_graph_replay_batch = forward_batch
+        self._prefill_graph_tail_bucket_rows = int(state.num_tokens)
+        try:
+            self.init_forward_metadata(forward_batch)
+        finally:
+            self._prefill_graph_tail_bucket_rows = None
         state.refresh(
             backend=self,
             live=self.forward_metadata,

@@ -2682,6 +2682,36 @@ class TestVerifyGraphRefresh(unittest.TestCase):
         self.assertTrue((metadata.dsv41_cmp_topk_length_c2 == 3).all())
 
 
+class TestPrefillGraphTailScatter(unittest.TestCase):
+    """The captured tail scatter keeps one buffer per bucket across replays."""
+
+    def _backend(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend._bcg_tail_scatter = {}
+        return backend
+
+    def test_scatter_buffer_is_persistent_and_refreshed(self):
+        backend = self._backend()
+        first = backend._prefill_graph_tail_scatter_indices(
+            torch.tensor([10, 12, 14], dtype=torch.int64), 8
+        )
+        # Rows past the live tail land on the dummy row past the bucket; the
+        # captured `[:num_tokens]` slice drops them.
+        self.assertEqual(first.tolist(), [10, 12, 14, 8, 8, 8, 8, 8])
+        second = backend._prefill_graph_tail_scatter_indices(
+            torch.tensor([3, 5], dtype=torch.int64), 8
+        )
+        self.assertIs(second, first)
+        self.assertEqual(first.tolist(), [3, 5, 8, 8, 8, 8, 8, 8])
+
+    def test_tail_rows_beyond_the_bucket_raise(self):
+        backend = self._backend()
+        with self.assertRaisesRegex(RuntimeError, "exceed the captured bucket"):
+            backend._prefill_graph_tail_scatter_indices(
+                torch.arange(9, dtype=torch.int64), 8
+            )
+
+
 class TestDs41OperatorResolver(unittest.TestCase):
     """The kernel routes retain the compressor wrapper and caching."""
 

@@ -4890,6 +4890,11 @@ class DeepseekV4Model(nn.Module):
                             tail, num_tokens=input_ids.shape[0]
                         )
                     ):
+                        block_rows = tail.token_indices.shape[0]
+                        if _is_npu:
+                            # The captured scatter consumes the whole bucket-sized
+                            # bridge; the live tail fills its prefix.
+                            block_rows = max(block_rows, input_ids.shape[0])
                         residual, pre, aux = (
                             self.decoder_replay_tail.run_in_prefill_graph(
                                 state=state,
@@ -4897,7 +4902,7 @@ class DeepseekV4Model(nn.Module):
                                 input_ids=input_ids,
                                 input_ids_global=input_ids_global,
                                 capture_dspark=capture_dspark,
-                                block_rows=tail.token_indices.shape[0],
+                                block_rows=block_rows,
                                 source_kv_layer_id=(
                                     self.late_layer_start
                                     if self.tail_writes_source_kv
