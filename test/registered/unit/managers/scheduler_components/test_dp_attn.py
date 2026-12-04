@@ -399,8 +399,9 @@ class TestDecodeToExtendConversionVote(CustomTestCase):
     takes the prefill result path, which commits them per-req instead of
     through the batch decode fold, and member rows carry no req."""
 
-    def _vote(self, *, beam):
+    def _vote(self, *, beam, backend_vote=None, idle=False):
         runner = Mock(spec=dp_attn.PrefillCudaGraphRunner)
+        runner._backend_vote_prefill_cuda_graph = backend_vote
         runner.enable_lora = False
         runner.max_context_size = None
         runner.max_seq_len = None
@@ -436,8 +437,8 @@ class TestDecodeToExtendConversionVote(CustomTestCase):
             patch.object(dp_attn, "get_cp_strategy", return_value=None),
         ):
             return dp_attn._local_prefill_cuda_graph_vote(
-                local_batch=batch,
-                num_tokens=2,
+                local_batch=None if idle else batch,
+                num_tokens=0 if idle else 2,
                 prefill_graph_runner=runner,
                 coordinated_prefill=True,
                 breakable_prefill=True,
@@ -450,6 +451,23 @@ class TestDecodeToExtendConversionVote(CustomTestCase):
 
     def test_beam_request_blocks_conversion(self):
         self.assertFalse(self._vote(beam=True))
+
+    def test_backend_can_veto_decode_before_conversion(self):
+        """A backend that needs native prefill rows must veto the DP replay."""
+        self.assertFalse(
+            self._vote(
+                beam=False,
+                backend_vote=lambda batch: not batch.forward_mode.is_decode(),
+            )
+        )
+
+    def test_backend_can_veto_an_idle_rank_before_padding(self):
+        """An empty rank must veto replay before DP padding hides its idleness."""
+        self.assertFalse(
+            self._vote(
+                beam=False, idle=True, backend_vote=lambda batch: batch is not None
+            )
+        )
 
 
 class TestPrefillCudaGraphVote(CustomTestCase):

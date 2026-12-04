@@ -65,6 +65,7 @@ from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -2771,6 +2772,11 @@ class LowRatioCompressAscendBackendMixin:
         _ds41_ops().mixed_quant_sparse_flash_mla_dsl(
             attention_q, out=attn_out, lse=lse, **attn_kwargs
         )
+        if isinstance(
+            getattr(fm, "dsv4_prefill_graph_state", None), Dsv41PrefillGraphMetadata
+        ):
+            # The operator can leave rows beyond cu_seqlens_q[-1] unwritten.
+            attn_out.masked_fill_(~fm.dsv41_live_mask_buf[:, None, None], 0)
         if attn_out.shape[0] < q.shape[0]:
             attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
         return attn_out
@@ -2813,13 +2819,15 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_topk_for_layer(self, fm, layer_id: int, ratio: int):
         """This layer's top-k: the owning source's staged buffer, else shared."""
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
-        topk = None
-        if graph_state is not None:
-            source_id = self._dsv41_topk_source_for(layer_id, ratio)
-            if source_id is not None:
-                topk = graph_state.topk_by_layer.get(source_id)
+        if graph_state is None:
+            return getattr(fm, f"c{ratio}_topk_indices", None)
+        source_id = self._dsv41_topk_source_for(layer_id, ratio)
+        topk = graph_state.topk_by_layer.get(source_id)
         if topk is None:
-            topk = getattr(fm, f"c{ratio}_topk_indices", None)
+            raise RuntimeError(
+                f"DSV4.1 prefill graph has no ratio-{ratio} top-k for layer "
+                f"{layer_id} from index source {source_id}"
+            )
         return topk
 
     def _dsv41_candidate_ratio(self) -> Optional[int]:
@@ -3619,8 +3627,8 @@ class DeepseekV4AscendAttnBackend(
         # coverage is handled by the speculative runner.
         if self.is_draft_worker:
             return False
-        # The captured prefill state has no C1/C2 index or candidate buffers.
-        if self._dsv4_has_low_ratio and not is_npu_arch35():
+        # The captured ratio-1/2 path uses the Ascend 950 operator ABI.
+        if self._dsv4_is_v41_model and not is_npu_arch35():
             return False
         parallel = get_parallel()
         if parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1:
@@ -3654,18 +3662,15 @@ class DeepseekV4AscendAttnBackend(
                 "DeepSeek-V4.1 prefill graph requires PP=1 (the mHC "
                 "pre-mix hand-off across pipeline stages is not wired)."
             )
-        if getattr(self, "enable_encoder_swa_bounded_replay", False):
-            raise ValueError(
-                "DeepSeek-V4.1 NPU prefill graph does not support encoder SWA "
-                "bounded replay yet; disable --enable-encoder-swa-bounded-replay "
-                "or --cuda-graph-backend-prefill=breakable."
+        if (
+            self.enable_encoder_swa_bounded_replay
+            or self.enable_decoder_swa_bounded_replay
+        ):
+            logger.info(
+                "DeepSeek-V4.1 SWA bounded replay uses eager prefill sources "
+                "and attention."
             )
-        if getattr(self, "enable_decoder_swa_bounded_replay", False):
-            raise ValueError(
-                "DeepSeek-V4.1 NPU prefill graph does not support decoder SWA "
-                "bounded replay yet; disable --enable-decoder-swa-bounded-replay "
-                "or --cuda-graph-backend-prefill=breakable."
-            )
+            return False
         self._validate_v41_candidate_spec()
         return True
 
@@ -3686,42 +3691,38 @@ class DeepseekV4AscendAttnBackend(
                 "DeepSeek-V4.1 candidate blocks cover %d of the %d top-k "
                 "slots (block=%d, blocks=%d); the candidate chain is a "
                 "configuration-level approximation.",
-                needed * block,
+                topk_blocks * block,
                 self._dsv4_index_topk,
                 block,
                 topk_blocks,
             )
 
     def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
-        if not self._dsv4_has_low_ratio:
-            return True
-        # A MIXED batch replays the EXTEND graph with decode rows; V4.1's
-        # extend/decode source and attention metadata are not interchangeable.
-        if forward_batch.forward_mode.is_mixed():
-            return False
-        original = forward_batch._original_forward_mode
-        if original is not None and original.is_decode():
-            # A decode batch converted into a 1-token EXTEND is not the
-            # verified V4.1 prefill topology; keep it eager.
-            return False
-        if forward_batch.forward_mode.is_idle():
-            return True
-        seq_lens_cpu = forward_batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
-                return False
-        return True
+        return self._can_replay_prefill(
+            mode=forward_batch.logical_forward_mode,
+            seq_lens_cpu=forward_batch.seq_lens_cpu,
+        )
 
-    def vote_prefill_cuda_graph(self, batch) -> bool:
-        if not self._dsv4_has_low_ratio:
+    def vote_prefill_cuda_graph(self, batch: Optional[ScheduleBatch]) -> bool:
+        if batch is None:
+            return not self.low_ratio_prefill_graph
+        return self._can_replay_prefill(
+            mode=batch.forward_mode, seq_lens_cpu=batch.seq_lens_cpu
+        )
+
+    def _can_replay_prefill(
+        self, *, mode: ForwardMode, seq_lens_cpu: Optional[torch.Tensor]
+    ) -> bool:
+        if not self.low_ratio_prefill_graph:
             return True
-        if batch.forward_mode.is_mixed():
+        # Vote on native rows before DP padding or decode-to-extend conversion.
+        if mode is not ForwardMode.EXTEND:
             return False
-        seq_lens_cpu = batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
-                return False
-        return True
+        return (
+            seq_lens_cpu is None
+            or not seq_lens_cpu.numel()
+            or int(seq_lens_cpu.max()) <= self.model_runner.model_config.context_len
+        )
 
     def _validate_spec_support(self, spec_algorithm) -> None:
         """The gate for every speculative-decoding constraint of this backend.
@@ -5179,20 +5180,20 @@ class DeepseekV4AscendAttnBackend(
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
         self._refresh_dsv4_graph_replay(ctx)
 
-    def _build_npu_compress_metadata(self, forward_batch: ForwardBatch) -> None:
-        """Eager compress-metadata dispatch: shared fm fields first, then the
-        compression-owning generation's builder."""
-        fm = self.forward_metadata
-        forward_mode = forward_batch.forward_mode
-        is_decode = forward_mode.is_decode()
-        # C2 addresses one cycle bank per request; build it whenever the ratio
-        # is present -- A5's ds41.compressor (CYCLE cache mode) and A3's
-        # _dsv41_a3_compressor both consume the table.
-        fm.dsv4_cycle_state_block_table = (
+    def _init_cycle_state_block_table(self, forward_batch: ForwardBatch) -> None:
+        # The A3 and A5 C2 compressors address one cycle bank per request.
+        self.forward_metadata.dsv4_cycle_state_block_table = (
             _build_cycle_state_block_table(forward_batch.req_pool_indices)
             if 2 in self._dsv4_compress_ratios
             else None
         )
+
+    def _build_npu_compress_metadata(self, forward_batch: ForwardBatch) -> None:
+        """Initialize the compressor's inputs and dispatch to its generation."""
+        fm = self.forward_metadata
+        forward_mode = forward_batch.forward_mode
+        is_decode = forward_mode.is_decode()
+        self._init_cycle_state_block_table(forward_batch)
         fm.dsv4_explicit_state_block_tables = {}
         fm.dsv4_max_input_capacity = 1 if is_decode else None
         if self._dsv4_has_c4 or self._dsv4_has_c128:
@@ -5426,8 +5427,8 @@ class DeepseekV4AscendAttnBackend(
         self._activate_request_window()
 
     def _build_npu_forward_metadata(
-        self, forward_batch: ForwardBatch, *, win_floor=None
-    ):
+        self, forward_batch: ForwardBatch, *, win_floor=None, prefill_graph_replay=False
+    ) -> ForwardMetadata:
         super().init_forward_metadata(forward_batch)
         fm = self.forward_metadata
 
@@ -5557,7 +5558,10 @@ class DeepseekV4AscendAttnBackend(
                     fm.actual_seq_lengths_kv = torch.where(
                         forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                     )
-                    if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                    if (
+                        self.is_hybrid_swa
+                        and self.full_to_swa_index_mapping is not None
+                    ):
                         # The base built only full pages. As in graph replay,
                         # leave one page of slack for the potentially lagging
                         # host bound.
@@ -5584,6 +5588,11 @@ class DeepseekV4AscendAttnBackend(
                 if fm.block_tables_swa is not None
                 else fm.block_tables
             )
+        if prefill_graph_replay:
+            # The captured bucket rebuilds row and dispatch metadata at its capacity.
+            self._init_cycle_state_block_table(forward_batch)
+            self._build_seq_metadata_prefill(forward_batch)
+            return fm
         self._init_dspark_sparse_metadata(forward_batch)
         if win_floor is not None:
             fm.dsv41_win_floor = win_floor
@@ -5645,12 +5654,19 @@ class DeepseekV4AscendAttnBackend(
         # live one.
         if forward_batch.can_run_tbo:
             raise RuntimeError("DSV4 prefill graph does not support TBO")
-        self.init_forward_metadata(forward_batch)
-        state.refresh(
-            backend=self,
-            live=self.forward_metadata,
-            forward_batch=forward_batch,
-        )
+        if isinstance(state, Dsv41PrefillGraphMetadata):
+            live = self._build_npu_forward_metadata(
+                forward_batch, prefill_graph_replay=True
+            )
+        else:
+            self.init_forward_metadata(forward_batch)
+            live = self.forward_metadata
+        state.refresh(backend=self, live=live, forward_batch=forward_batch)
+        if isinstance(state, Dsv41PrefillGraphMetadata):
+            # The captured source and attention bypass the pool's per-layer waits.
+            self.token_to_kv_pool.wait_layer_transfer(
+                len(self._dsv4_compress_ratios) - 1
+            )
         # The captured object owns every tensor the graph reads; eager
         # attention breaks read it too, so they see the refreshed values.
         self.forward_metadata = capture_metadata

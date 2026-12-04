@@ -98,6 +98,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.mem_cache.dsv41_request_window import WindowLayout
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.test.test_utils import CustomTestCase
 
 
 class _Ds41Stub(ModuleType):
@@ -2798,7 +2799,7 @@ def _v41_prefill_batch(*, positions, out_cache_loc, req_index=2):
     )
 
 
-class TestV41PrefillGraphMetadata(unittest.TestCase):
+class TestV41PrefillGraphMetadata(CustomTestCase):
     """The V4.1 contract owns capacity buffers and refreshes them in place."""
 
     def _allocate(self, *, num_tokens=8, separate_swa=False):
@@ -2883,10 +2884,11 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
             live=live,
             forward_batch=_v41_prefill_batch(
                 positions=[3, 4, 5, 6, 7, 0, 0, 0],
-                out_cache_loc=[200, 201, 202, 203, 204],
+                out_cache_loc=[200, 201, 202, 203, 204, 300, 301, 302],
                 req_index=2,
             ),
         )
+        self.assertEqual(state.swa_loc.tolist(), [200, 201, 202, 203, 204, 0, 0, 0])
         for name, pointer in pointers.items():
             self.assertEqual(getattr(state, name).data_ptr(), pointer)
         self.assertEqual(state.positions_token.tolist(), [3, 4, 5, 6, 7, 0, 0, 0])
@@ -2937,6 +2939,32 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertEqual(state.swa_page_table.tolist(), [[5, 6, 7, 8]])
         self.assertIs(seed.c1_page_table, state.full_block_table)
 
+    def test_ratio_one_graph_does_not_need_a_cycle_bank(self):
+        backend = _low_ratio_backend(ratios=(1,))
+        backend.device = "cpu"
+        backend.req_to_token_pool = SimpleNamespace(row_width=512)
+        backend.token_to_kv_pool.translate_loc_from_full_to_swa = lambda loc: loc
+        seed = _v41_prefill_seed(
+            num_tokens=4,
+            extent=4,
+            prefix=0,
+            block_tables=torch.zeros((1, 4), dtype=torch.int32),
+        )
+        seed.dsv4_cycle_state_block_table = None
+        del seed.kernel_metadata["c2a_metadata"]
+        del seed.kernel_metadata["c2a_qli_metadata"]
+        state = Dsv41PrefillGraphMetadata.allocate(
+            backend=backend, seed=seed, num_tokens=4
+        )
+        self.assertIsNone(state.metadata.dsv4_cycle_state_block_table)
+
+    def test_refresh_rejects_a_shorter_dispatch_table(self):
+        backend, _, state, _, _ = self._allocate()
+        dispatch = _v41_kernel_metadata()
+        dispatch["c1a_qli_metadata"] = torch.zeros(512, dtype=torch.int32)
+        with self.assertRaisesRegex(RuntimeError, "c1a_qli_metadata ABI changed"):
+            state._copy_kernel_metadata(dispatch, strict=True)
+
     def test_token_overflow_raises_instead_of_truncating(self):
         backend, _, state, _, _ = self._allocate(num_tokens=8)
         live = _v41_prefill_seed(
@@ -2969,6 +2997,31 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertEqual(state.cycle_state_block_table.tolist(), [0])
         self.assertEqual(state.actual_q_pa.tolist(), [0, 1])
 
+    def test_attention_zeroes_rows_the_graph_kernel_does_not_write(self):
+        backend, metadata, state, _, _ = self._allocate(num_tokens=4)
+        backend.forward_metadata = metadata
+        backend.token_to_kv_pool.get_swa_buffer = lambda layer_id: torch.zeros(
+            (1, 128, 1, 544), dtype=torch.uint8
+        )
+        state.live_mask.copy_(torch.tensor([True, True, False, False]))
+
+        def fake_attention(q, *, out, **kwargs):
+            out.fill_(float("nan"))
+            out[:2].fill_(1)
+
+        with patch.object(DS41, "mixed_quant_sparse_flash_mla_dsl", fake_attention):
+            out = backend._forward_low_ratio_attention(
+                q=torch.zeros((4, 64, 512), dtype=torch.bfloat16),
+                layer=SimpleNamespace(layer_id=0, scaling=0.1),
+                forward_batch=SimpleNamespace(
+                    forward_mode=dsv4_backend.ForwardMode.EXTEND
+                ),
+                attn_sink=None,
+                compress_ratio=0,
+            )
+        torch.testing.assert_close(out[:2], torch.ones_like(out[:2]))
+        torch.testing.assert_close(out[2:], torch.zeros_like(out[2:]))
+
     def test_topk_outputs_are_kept_per_layer(self):
         _, _, state, _, _ = self._allocate()
         first = torch.zeros((8, 4), dtype=torch.int32)
@@ -2979,7 +3032,7 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertIs(state.topk_by_layer[4], second)
 
 
-class TestV41TopkSourceResolution(unittest.TestCase):
+class TestV41TopkSourceResolution(CustomTestCase):
     """Consumer layers read the last same-ratio index source's top-k."""
 
     def _backend(self):
@@ -3014,8 +3067,17 @@ class TestV41TopkSourceResolution(unittest.TestCase):
         eager = SimpleNamespace(c2_topk_indices=shared)
         self.assertIs(backend._dsv41_topk_for_layer(eager, 4, 2), shared)
 
+    def test_graph_rejects_missing_source_even_when_shared_topk_exists(self):
+        backend = self._backend()
+        fm = SimpleNamespace(
+            dsv4_prefill_graph_state=SimpleNamespace(topk_by_layer={}),
+            c2_topk_indices=torch.zeros(3, dtype=torch.int32),
+        )
+        with self.assertRaisesRegex(RuntimeError, "layer 4 from index source 3"):
+            backend._dsv41_topk_for_layer(fm, 4, 2)
 
-class TestV41DispatchMetadata(unittest.TestCase):
+
+class TestV41DispatchMetadata(CustomTestCase):
     """Capacity buffers must produce the same dispatch key set as eager."""
 
     def test_attention_keys_and_dead_rows(self):
@@ -3068,7 +3130,7 @@ class TestV41DispatchMetadata(unittest.TestCase):
         )
 
 
-class TestV41PrefillCapability(unittest.TestCase):
+class TestV41PrefillCapability(CustomTestCase):
     """The contract gate is one switch for metadata, source and attention."""
 
     def _backend(self, *, low_ratio=True, encoder_replay=False, decoder_replay=False):
@@ -3129,49 +3191,43 @@ class TestV41PrefillCapability(unittest.TestCase):
             # falls back to eager instead of raising.
             self.assertFalse(self._backend()._supports_dsv4_prefill_graph_capture())
 
-    def test_bounded_replay_is_rejected_for_v41_prefill_graph(self):
+    def test_bounded_replay_keeps_sources_and_attention_eager(self):
         with self._patch():
-            with self.assertRaisesRegex(ValueError, "encoder SWA bounded replay"):
+            self.assertFalse(
                 self._backend(
                     encoder_replay=True
                 )._supports_dsv4_prefill_graph_capture()
-            with self.assertRaisesRegex(ValueError, "decoder SWA bounded replay"):
+            )
+            self.assertFalse(
                 self._backend(
                     decoder_replay=True
                 )._supports_dsv4_prefill_graph_capture()
+            )
 
 
-class TestV41PrefillAdmission(unittest.TestCase):
-    def test_mixed_and_over_context_batches_are_rejected(self):
+class TestV41PrefillAdmission(CustomTestCase):
+    def test_runtime_and_dp_vote_enforce_the_same_prefill_layout(self):
         backend = _low_ratio_backend()
-        backend.max_context_len = 10
-        mixed = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_mixed=lambda: True, is_idle=lambda: False),
-            _original_forward_mode=None,
-            seq_lens_cpu=torch.tensor([1], dtype=torch.int32),
+        backend.low_ratio_prefill_graph = True
+        backend.model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(context_len=10)
         )
-        self.assertFalse(backend.can_run_prefill_cuda_graph(mixed))
-        self.assertFalse(backend.vote_prefill_cuda_graph(mixed))
-        long = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_mixed=lambda: False, is_idle=lambda: False),
-            _original_forward_mode=None,
-            seq_lens_cpu=torch.tensor([11], dtype=torch.int32),
-        )
-        self.assertFalse(backend.can_run_prefill_cuda_graph(long))
-        self.assertFalse(backend.vote_prefill_cuda_graph(long))
-        converted = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_mixed=lambda: False, is_idle=lambda: False),
-            _original_forward_mode=SimpleNamespace(is_decode=lambda: True),
-            seq_lens_cpu=torch.tensor([1], dtype=torch.int32),
-        )
-        self.assertFalse(backend.can_run_prefill_cuda_graph(converted))
-        ok = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_mixed=lambda: False, is_idle=lambda: False),
-            _original_forward_mode=None,
-            seq_lens_cpu=torch.tensor([9], dtype=torch.int32),
-        )
-        self.assertTrue(backend.can_run_prefill_cuda_graph(ok))
-        self.assertTrue(backend.vote_prefill_cuda_graph(ok))
+        self.assertFalse(backend.vote_prefill_cuda_graph(None))
+        mode = dsv4_backend.ForwardMode
+        for forward_mode, seq_len, allowed in (
+            (mode.EXTEND, 10, True),
+            (mode.EXTEND, 11, False),
+            (mode.MIXED, 1, False),
+            (mode.DECODE, 1, False),
+        ):
+            with self.subTest(mode=forward_mode, seq_len=seq_len):
+                batch = SimpleNamespace(
+                    forward_mode=forward_mode,
+                    logical_forward_mode=forward_mode,
+                    seq_lens_cpu=torch.tensor([seq_len], dtype=torch.int32),
+                )
+                self.assertEqual(backend.can_run_prefill_cuda_graph(batch), allowed)
+                self.assertEqual(backend.vote_prefill_cuda_graph(batch), allowed)
 
 
 if __name__ == "__main__":

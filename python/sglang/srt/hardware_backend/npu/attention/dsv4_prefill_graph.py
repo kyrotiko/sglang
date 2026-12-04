@@ -48,9 +48,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 import torch
 
 if TYPE_CHECKING:
-    from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
-        ForwardMetadata,
-    )
+    from sglang.srt.hardware_backend.npu.attention.ascend_backend import ForwardMetadata
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 # One request.  Raising this requires the fused indexer / sparse-attention
@@ -232,6 +230,11 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
                     )
                 dst.zero_()
                 continue
+            if strict and src.shape != dst.shape:
+                raise RuntimeError(
+                    f"DSV4 prefill graph {key} ABI changed: "
+                    f"live={tuple(src.shape)} captured={tuple(dst.shape)}"
+                )
             if src.numel() > dst.numel():
                 raise RuntimeError(
                     f"DSV4 prefill graph {key} overflow: "
@@ -452,7 +455,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
     full_block_table: torch.Tensor
     swa_page_table: torch.Tensor
     swa_shared_with_full: bool
-    cycle_state_block_table: torch.Tensor
+    cycle_state_block_table: Optional[torch.Tensor]
 
     def __init__(self) -> None:
         super().__init__()
@@ -505,9 +508,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         else:
             self.swa_page_table = torch.zeros((max_reqs, page_cols), **int32)
 
-        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-            DSV41_INDEX_PAGE_SIZE,
-        )
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV41_INDEX_PAGE_SIZE
 
         for ratio in self.ratios:
             stride = (page_size // ratio) // DSV41_INDEX_PAGE_SIZE
@@ -521,7 +522,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 (max_reqs, page_cols * stride), **int32
             )
 
-        self.cycle_state_block_table = torch.zeros(max_reqs, **int32)
+        self.cycle_state_block_table = (
+            torch.zeros(max_reqs, **int32) if 2 in self.ratios else None
+        )
 
         if not seed.kernel_metadata:
             raise RuntimeError(
@@ -570,6 +573,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 self.out_loc_scratch
             ).to(torch.int64)
         )
+        # Both SWA writers can target reserved slot zero for dead rows.
+        self.swa_loc.masked_fill_(~self.live_mask, 0)
 
         for ratio in self.ratios:
             backend._dsv41_fill_ratio_rows(
@@ -599,10 +604,11 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             _copy_table(self.swa_page_table, live.swa_page_table, "swa_page_table")
         self._refresh_index_page_tables(backend)
 
-        _copy_1d(
-            self.cycle_state_block_table,
-            live.dsv4_cycle_state_block_table[: self.max_reqs],
-        )
+        if self.cycle_state_block_table is not None:
+            assert live.dsv4_cycle_state_block_table is not None, (
+                "ratio-2 prefill graph requires compressor request banks"
+            )
+            _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
 
         self._refresh_dispatch_metadata(backend)
 
@@ -623,12 +629,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self._copy_kernel_metadata(dispatch, strict=True)
 
     def _refresh_index_page_tables(self, backend) -> None:
-        from sglang.srt.layers.attention.dsv4.metadata import (
-            expand_index_page_table,
-        )
-        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-            DSV41_INDEX_PAGE_SIZE,
-        )
+        from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV41_INDEX_PAGE_SIZE
 
         for ratio, dst in self.index_page_tables.items():
             expanded = expand_index_page_table(
@@ -659,7 +661,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self.swa_page_table.zero_()
         for dst in self.index_page_tables.values():
             dst.zero_()
-        self.cycle_state_block_table.zero_()
+        if self.cycle_state_block_table is not None:
+            self.cycle_state_block_table.zero_()
 
         self._refresh_dispatch_metadata(backend)
 

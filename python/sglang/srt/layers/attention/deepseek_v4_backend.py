@@ -1893,11 +1893,13 @@ class DeepseekV4AttnBackend(
             forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
         )
 
-    def vote_prefill_cuda_graph(self, batch: ScheduleBatch) -> bool:
-        """`can_run_prefill_cuda_graph`'s late-layer tail check judged from the
-        schedule batch, for the DP prefill-graph vote: no rank replays the graph
-        while another runs the step eagerly."""
-        if not self.enable_decoder_swa_bounded_replay:
+    def vote_prefill_cuda_graph(self, batch: Optional[ScheduleBatch]) -> bool:
+        """Check the late-layer tail before the DP ranks agree on graph replay."""
+        if (
+            batch is None
+            or batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or not self.enable_decoder_swa_bounded_replay
+        ):
             return True
         full_hidden_states = (
             get_server_return_hidden_states_mode() == CaptureHiddenMode.FULL
