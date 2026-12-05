@@ -2712,6 +2712,44 @@ class TestPrefillGraphTailScatter(unittest.TestCase):
             )
 
 
+class TestTailGraphMetadata(unittest.TestCase):
+    """Each tail row bucket owns one fixed metadata refreshed in place."""
+
+    def _backend(self, live_batch):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend._tail_graph_states = {}
+        backend._tail_graph_live_batch = live_batch
+        return backend
+
+    def test_padded_tail_view_zero_fills_the_capacity_tail(self):
+        live = SimpleNamespace(
+            late_layer_tail=SimpleNamespace(positions=torch.arange(3)),
+            full_out_cache_loc=torch.tensor([10, 11, 12]),
+        )
+        backend = self._backend(SimpleNamespace())
+        view = backend._tail_graph_padded_batch(live, 5)
+        self.assertEqual(view.positions.tolist(), [0, 1, 2, 0, 0])
+        self.assertEqual(view.out_cache_loc.tolist(), [10, 11, 12, 0, 0])
+        self.assertEqual(view.global_num_token_non_padded_cpu, 3)
+
+    def test_capture_pass_requires_the_bucket_state(self):
+        backend = self._backend(SimpleNamespace())
+        with self.assertRaisesRegex(RuntimeError, "missing at capture"):
+            backend.enter_tail_graph_metadata(128, refresh=False)
+        state = object()
+        backend._tail_graph_states[128] = state
+        self.assertIs(backend.enter_tail_graph_metadata(128, refresh=False), state)
+
+    def test_v4_generation_stays_on_the_eager_break(self):
+        backend = self._backend(SimpleNamespace())
+        backend._prefill_graph_metadata_cls = MagicMock(
+            return_value=Dsv4PrefillGraphMetadata
+        )
+        backend._build_late_layer_tail_metadata = MagicMock()
+        self.assertIsNone(backend.prepare_tail_graph_metadata(128))
+        backend._build_late_layer_tail_metadata.assert_not_called()
+
+
 class TestPrefillGraphTailBreak(unittest.TestCase):
     """The break brackets the tail; it must not swap the extend batch fields.
 
