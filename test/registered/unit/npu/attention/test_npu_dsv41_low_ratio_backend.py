@@ -3043,6 +3043,24 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertEqual(state.cycle_state_block_table.tolist(), [0])
         self.assertEqual(state.actual_q_pa.tolist(), [0, 1])
 
+    def test_bind_drops_the_eager_tail_marker(self):
+        # A leftover LateLayerTail would shadow the capacity swa_loc buffer in
+        # get_swa_out_cache_loc with its live-sized row slots.
+        backend = _v41_prefill_backend()
+        seed = _v41_prefill_seed(
+            num_tokens=8,
+            extent=8,
+            prefix=0,
+            block_tables=torch.zeros((1, 4), dtype=torch.int32),
+        )
+        seed.late_layer_tail = object()
+
+        Dsv41PrefillGraphMetadata.allocate(
+            backend=backend, seed=seed, num_tokens=8
+        )
+
+        self.assertIsNone(seed.late_layer_tail)
+
     def test_topk_outputs_are_kept_per_layer(self):
         _, _, state, _, _ = self._allocate()
         first = torch.zeros((8, 4), dtype=torch.int32)

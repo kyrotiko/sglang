@@ -693,6 +693,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         metadata.dsv41_win_topk_length = self.win_topk_length
         metadata.dsv41_live_mask_buf = self.live_mask
         metadata.dsv4_cycle_state_block_table = self.cycle_state_block_table
+        # The fixed row buffers replace the eager tail's: a leftover
+        # LateLayerTail would shadow ``swa_loc`` with its live-sized buffer.
+        metadata.late_layer_tail = None
         metadata.dsv4_explicit_state_block_tables = {}
         metadata.dsv4_max_input_capacity = self.num_tokens
         # The per-layer source outputs are graph-pool tensors bound through
