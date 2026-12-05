@@ -60,6 +60,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    bucket_body_batch,
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
@@ -359,6 +360,7 @@ class DecoderReplayTail:
             backend = get_attn_backend()
             tail_state = None
             saved_meta = saved_loc = None
+            body_context = nullcontext()
             if is_npu():
                 # Every tensor the captured tail reads by address lives on the
                 # per-rows metadata; capture just points the backend at it.
@@ -371,15 +373,17 @@ class DecoderReplayTail:
                     backend.forward_metadata = tail_state.metadata
                     # The KV write reads the fixed capacity row slots.
                     batch.out_cache_loc = tail_state.out_loc_scratch
+                body_context = bucket_body_batch(batch)
             try:
-                residual, pre, aux = self._layer_stack(
-                    rebuild(inputs[:num_state]),
-                    positions=inputs[num_state],
-                    input_ids=inputs[num_state + 1],
-                    input_ids_global=ids,
-                    forward_batch=batch,
-                    capture_dspark=capture_dspark,
-                )
+                with body_context:
+                    residual, pre, aux = self._layer_stack(
+                        rebuild(inputs[:num_state]),
+                        positions=inputs[num_state],
+                        input_ids=inputs[num_state + 1],
+                        input_ids_global=ids,
+                        forward_batch=batch,
+                        capture_dspark=capture_dspark,
+                    )
             finally:
                 if tail_state is not None:
                     backend.forward_metadata = saved_meta

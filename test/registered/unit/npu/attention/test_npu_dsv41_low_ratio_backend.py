@@ -2750,6 +2750,33 @@ class TestTailGraphMetadata(unittest.TestCase):
         backend._build_late_layer_tail_metadata.assert_not_called()
 
 
+class TestTailBucketBodyBatch(unittest.TestCase):
+    """The bucket body runs with the piecewise batch it was captured for.
+
+    NPU's attention custom op sizes its rows from the piecewise batch's host
+    count.  The runner scopes the body with the live step batch while the fixed
+    metadata is allocated for the bucket, so the body re-points the context and
+    restores the outer scope afterwards.
+    """
+
+    def test_body_batch_replaces_the_step_batch_and_restores_it(self):
+        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+            get_tc_piecewise_forward_context,
+            set_tc_piecewise_forward_context,
+        )
+        from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+            bucket_body_batch,
+        )
+
+        step = SimpleNamespace(global_num_token_non_padded_cpu=3)
+        bucket = SimpleNamespace(global_num_token_non_padded_cpu=8)
+        with set_tc_piecewise_forward_context(step, [], None, [], []):
+            context = get_tc_piecewise_forward_context()
+            with bucket_body_batch(bucket):
+                self.assertIs(context.forward_batch, bucket)
+            self.assertIs(context.forward_batch, step)
+
+
 class TestPrefillGraphTailBreak(unittest.TestCase):
     """The break brackets the tail; it must not swap the extend batch fields.
 
