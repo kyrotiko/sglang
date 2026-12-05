@@ -759,9 +759,20 @@ class AscendAttnBackend(AttentionBackend):
             return
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
-            self.forward_metadata.extend_seq_lens_cpu_int = (
-                forward_batch.extend_seq_lens.cpu().int()
-            )
+            extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+            if (
+                forward_batch.logical_forward_mode is ForwardMode.EXTEND
+                and extend_lens_cpu is not None
+                and len(extend_lens_cpu) == forward_batch.extend_seq_lens.numel()
+            ):
+                # The host list was used to build the device tensor for this extend.
+                self.forward_metadata.extend_seq_lens_cpu_int = torch.tensor(
+                    extend_lens_cpu, dtype=torch.int32, device="cpu"
+                )
+            else:
+                self.forward_metadata.extend_seq_lens_cpu_int = (
+                    forward_batch.extend_seq_lens.cpu().int()
+                )
         if not dense_mla_dcp_partial:
             if forward_batch.seq_lens is not None:
                 self.forward_metadata.seq_lens = forward_batch.seq_lens.int()
