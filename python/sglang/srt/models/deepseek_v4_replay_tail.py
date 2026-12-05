@@ -208,11 +208,9 @@ class DecoderReplayTail:
 
         dp = get_parallel().attn_dp_size > 1
         if is_npu():
-            # The tail graph runs from the prefill graph's break
-            # (run_in_prefill_graph); feed its warm gate here and leave the
-            # inline eager tail path unchanged.
-            counts = forward_batch.global_num_tokens_cpu
-            self.runner.ready(max(counts) if dp and counts else num_tokens)
+            # NPU runs the tail from the prefill graph's eager break; the
+            # row-bucket graphs behind ``run`` need bucket-sized batch state,
+            # which the NPU in-layer KV write does not have.
             return False, None
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
             return False, None
@@ -327,15 +325,17 @@ class DecoderReplayTail:
         ``out_rows`` rows. Under DP every rank replays the bucket of the largest
         ``dp_rows``. Returns None when the graph is missing and ``may_capture``
         is false."""
+        if is_npu():
+            # The NPU in-layer KV write reads live-sized batch state, which a
+            # row-bucket graph captured at another row count cannot describe.
+            return None
         if forward_batch.forward_mode.is_idle():
             # An idle DP rank runs the extend's graph, with no rows of its own.
             forward_batch = copy.copy(forward_batch)
             forward_batch.forward_mode = ForwardMode.EXTEND
         gather = dp_rows is not None and get_moe_a2a_backend().is_none()
         # Ranks in the DP layout the MoE sees: all of them when it gathers.
-        # AscendOps sizes its DP-wide collectives from the same full count list.
-        full_counts = gather or get_moe_a2a_backend().is_ascend_ops()
-        layout = None if dp_rows is None else (len(dp_rows) if full_counts else 1)
+        layout = None if dp_rows is None else (len(dp_rows) if gather else 1)
         gather_ids = gather and self._model.late_layer_vl_routing
         if input_ids_global is None:
             input_ids_global = input_ids
@@ -741,8 +741,10 @@ def _tail_layers_in_prefill_graph(
     input_ids: torch.Tensor,
     input_ids_global: torch.Tensor,
 ) -> None:
-    # Its row-bucket graphs capture behind TP-group barriers, on every device.
-    note_rank_barrier_in_prefill_graph()
+    if is_cuda():
+        # Its row-bucket graphs capture behind TP-group barriers.  The NPU tail
+        # runs eagerly and captures no nested graphs.
+        note_rank_barrier_in_prefill_graph()
     backend = get_attn_backend()
     saved, forward_batch = _enter_eager_tail_in_prefill_graph(
         backend, get_tc_piecewise_forward_context().forward_batch, source_kv_layer_id

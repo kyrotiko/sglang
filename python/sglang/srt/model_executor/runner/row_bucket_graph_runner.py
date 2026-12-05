@@ -40,7 +40,6 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel, get_schedule
-from sglang.srt.utils import get_device_module, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -222,7 +221,7 @@ class RowBucketGraphRunner:
         global_num_rows: Optional[int] = None,
     ) -> _Graph:
         start = time.perf_counter()
-        free_before = torch.cuda.mem_get_info()[0] if is_cuda() else 0
+        free_before = torch.cuda.mem_get_info()[0]
         inputs = [buf[:rows] for buf in static]
         # The layers read the step's batch; the copy's count tensor is the graph's.
         # Host-side row counts read during capture cover the whole bucket.
@@ -300,15 +299,14 @@ class RowBucketGraphRunner:
         start,
         free_before,
     ) -> _Graph:
-        device_module = get_device_module()
-        pool = get_or_create_global_graph_memory_pool(device_module)
+        pool = get_or_create_global_graph_memory_pool(torch.cuda)
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
             # The warmups run eagerly; their KV writes repeat the replay's.
             for _ in range(2):
-                device_module.synchronize()
+                torch.cuda.synchronize()
                 tp_group.barrier()
                 body()
             with (
@@ -318,12 +316,12 @@ class RowBucketGraphRunner:
                     pool=pool,
                     stream=ctx.stream,
                     # Captured while serving: other threads may use CUDA meanwhile.
-                    capture_error_mode=("thread_local" if is_cuda() else "global"),
+                    capture_error_mode="thread_local",
                 ),
             ):
                 outputs = body()
-        device_module.current_stream().wait_stream(ctx.stream)
-        device_module.synchronize()
+        torch.cuda.current_stream().wait_stream(ctx.stream)
+        torch.cuda.synchronize()
         recorded = _Graph(
             graph,
             num_token_non_padded,
@@ -331,7 +329,7 @@ class RowBucketGraphRunner:
             (capture_batch, get_attn_backend().forward_metadata),
         )
         seconds = time.perf_counter() - start
-        used = free_before - (torch.cuda.mem_get_info()[0] if is_cuda() else 0)
+        used = free_before - torch.cuda.mem_get_info()[0]
         self.capture_seconds += seconds
         self.capture_bytes += used
         if get_parallel().tp_rank == 0:
