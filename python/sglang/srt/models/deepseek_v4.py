@@ -1827,6 +1827,12 @@ class MQALayer(MqaAttentionBase):
             return
         if not envs.SGLANG_NPU_V41F_QKV_LORA.get():
             return
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+            use_dsv41_mqsmla_kv_layout,
+        )
+
+        if use_dsv41_mqsmla_kv_layout():
+            return
         if self.attn_tp_size != 1 or self.n_local_heads != 64:
             return
         if self.qk_rope_head_dim != 64 or self.head_dim != 512:
@@ -2490,6 +2496,7 @@ class MQALayer(MqaAttentionBase):
         x_linear = x_quant if x_quant is not None else x
         if (
             self.use_v41f_qkv_lora
+            and getattr(attn_backend, "use_dsv41_flashmla", False)
             and isinstance(x_linear, torch.Tensor)
             and x_linear.shape[0] > 0
         ):
@@ -2710,6 +2717,7 @@ class MQALayer(MqaAttentionBase):
         x_linear = x_quant if x_quant is not None else x
         if (
             self.use_v41f_qkv_lora
+            and getattr(attn_backend, "use_dsv41_flashmla", False)
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
@@ -2721,6 +2729,7 @@ class MQALayer(MqaAttentionBase):
                 self._forward_prepare_v41f_qkv_lora(
                     x, positions, forward_batch, attn_backend, q_out
                 ),
+                None,
                 None,
             )
         if self.fuse_wqa_wkv:
@@ -3292,6 +3301,20 @@ class MQALayer(MqaAttentionBase):
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
         tail_attention = None
+        # The fused FlashMLA decode returns (fp8, sf) and skips the model-side
+        # Q/O RoPE and output quant, but only when the fused WV+O projection
+        # will consume that pair. Bind the decision before prepare so prepare,
+        # attention and projection all agree on this call.
+        self.attn_mqa._v41f_fused_flashmla_call = (
+            getattr(attn_backend, "use_dsv41_flashmla", False)
+            and self._use_fused_flashmla_decode(forward_batch)
+            and not defer_all_reduce
+        )
+        # The fused kernel must rope with the same positions the model would
+        # have used; forward_batch.positions is not guaranteed to be that tensor
+        # (DP attention / mrope rewrites it before the layer).
+        self.attn_mqa._v41f_positions = positions
+
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.

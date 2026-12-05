@@ -160,9 +160,7 @@ def _seqused_q_kwargs(cu_seqlens_q: Optional[torch.Tensor]) -> dict:
 def _ds41_ops():
     """Resolve the DSV4.1 DSL operator APIs (``_dsl`` suffix, sgl-kernel-npu
     #2fd12542) and the ops-transformer compressor wrapper (whose CANN backend is
-    the vendored ds41 compressor). The attention side is FlashMLA (see
-    ``dsv41_flashmla_adapter``); the DSL members kept here are the compressor,
-    index-K store and QLI/QSLI operators."""
+    the vendored ds41 compressor). Both A5 attention paths use these operators."""
     from sgl_kernel_npu.operators.attention import compressor_v2
     from sgl_kernel_npu.operators.indexer import (
         indexer_prologue_k_dsl,
@@ -182,10 +180,23 @@ def _ds41_ops():
     )
 
 
+@functools.cache
+def _dsv41_mqsmla_ops():
+    from sgl_kernel_npu.operators.attention import (
+        mixed_quant_sparse_flash_mla_dsl,
+        mixed_quant_sparse_flash_mla_metadata_dsl,
+    )
+
+    return SimpleNamespace(
+        mixed_quant_sparse_flash_mla_dsl=mixed_quant_sparse_flash_mla_dsl,
+        mixed_quant_sparse_flash_mla_metadata_dsl=mixed_quant_sparse_flash_mla_metadata_dsl,
+    )
+
+
 def _dsv41_flashmla_failfast() -> None:
     """Fail fast when the FlashMLA attention stack is missing on A5.
 
-    The A5 attention path has no DSL fallback: flash_mla (the Ascend wheel
+    Workers using FlashMLA need flash_mla (the Ascend wheel
     built from DeepInfer's vendor/FlashMLA submodule with
     FLASH_MLA_BUILD_TARGET_PLATFORM=ASCEND) plus tilelang/tile_kernels (the
     vendored KV operators) are hard requirements.
@@ -198,8 +209,7 @@ def _dsv41_flashmla_failfast() -> None:
             missing.append(module)
     if missing:
         raise ImportError(
-            "DeepSeek-V4.1 on Ascend A5 runs attention through FlashMLA and the "
-            "vendored DeepInfer KV operators, with no DSL fallback. Missing "
+            "DeepSeek-V4.1 FlashMLA requires the vendored DeepInfer KV operators. Missing "
             f"module(s): {', '.join(missing)}. Install the flash_mla Ascend "
             "wheel (built from DeepInfer's vendor/FlashMLA submodule) and the "
             "tilelang / tile_kernels packages."  # noqa: E501
@@ -1574,6 +1584,7 @@ class LowRatioCompressAscendBackendMixin:
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
     low_ratio_prefill_graph = False
+    use_dsv41_flashmla = False
     # Set by write_tail_source_kv; forward_low_ratio_sources skips the
     # compressor for this layer inside the tail.
     tail_source_kv_layer_id: Optional[int] = None
@@ -1816,7 +1827,13 @@ class LowRatioCompressAscendBackendMixin:
                 layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
             )
         else:
-            topk, _ = self._dsv41_index_full_topk(layer, x, q_lora, pos, forward_batch)
+            topk, _ = self._dsv41_index_full_topk(
+                layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
+            )
+        if self.use_dsv41_flashmla:
+            # FlashMLA consumes physical pool slots: rewrite in place right
+            # where QLI produced them, inheriting the capture topology.
+            self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch)
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
@@ -2615,14 +2632,7 @@ class LowRatioCompressAscendBackendMixin:
         dst.copy_(lens.to(torch.int32).view(-1, 1))
 
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
-        """A3: MQSMLA/SMLA dispatch tables; A5: FlashMLA geometry refresh.
-
-        The A5 attention kernels consume the geometry buffers carried on the
-        forward metadata directly (``dsv41_win_sparse_indices`` /
-        ``dsv41_win_topk_length`` and ``dsv41_cmp_topk_length_c{r}``, plus the
-        QLI physicalized ``c{r}_topk_indices``), so this half only refreshes
-        them in place — the buffers live on the fm, not in kernel_metadata.
-        """
+        """Prepare per-row geometry and dispatch tables for the active attention ABI."""
         fm = self.forward_metadata
         if not is_npu_arch35():
             out = {}
@@ -2644,6 +2654,11 @@ class LowRatioCompressAscendBackendMixin:
                     metadata = buf
                 out[key] = metadata
             return out
+        if self.use_dsv41_flashmla:
+            self._dsv41_window_indices(forward_batch)
+            for ratio in self._dsv41_low_ratios():
+                self._dsv41_cmp_topk_length(forward_batch, ratio)
+            return {}
         _, win_lengths = self._dsv41_window_indices(forward_batch)
         cmp_lengths_by_ratio = {
             ratio: self._dsv41_cmp_topk_length(forward_batch, ratio)
@@ -2678,7 +2693,7 @@ class LowRatioCompressAscendBackendMixin:
         path and the prefill replay refresh both call this, so the captured
         kernels read one schedule shape for every live T.
         """
-        ds41 = _ds41_ops()
+        ds41 = _dsv41_mqsmla_ops()
         head_num = int(self._dsv4_q_head_num)
         # The DSV4 pool exposes qk_nope/qk_rope head dims but no ``head_dim``
         # attribute (an AttributeError); take the width from the backend config.
@@ -2837,6 +2852,10 @@ class LowRatioCompressAscendBackendMixin:
                     attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
                 )
             return attn_out
+        if not self.use_dsv41_flashmla:
+            return self._dsv41_mqsmla_attention(
+                q, layer, forward_batch, attn_sink, compress_ratio
+            )
         # A5 FlashMLA: decode/verify flatten the query rows into the paged
         # decode API over both quantized pools; prefill gathers both sides
         # into one BF16 buffer and calls the varlen sparse kernel.
@@ -2858,6 +2877,84 @@ class LowRatioCompressAscendBackendMixin:
                 fp8 = F.pad(fp8, (0, 0, 0, 0, 0, pad))
                 sf = F.pad(sf, (0, 0, 0, 0, 0, pad))
             return fp8, sf
+        if attn_out.shape[0] < q.shape[0]:
+            attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
+        return attn_out
+
+    def _dsv41_mqsmla_attention(
+        self, q, layer, forward_batch, attn_sink, compress_ratio
+    ) -> torch.Tensor:
+        fm = self.forward_metadata
+        pool = self.token_to_kv_pool
+        metadata = fm.kernel_metadata[
+            "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
+        ]
+        # The metadata pass owns A5's explicit window geometry.
+        query_tokens = self._dsv41_query_row_count(forward_batch)
+        attention_q = q if query_tokens is None else q[:query_tokens]
+        win_indices = fm.dsv41_win_sparse_indices
+        win_lengths = fm.dsv41_win_topk_length
+        attn_kwargs = dict(
+            ori_kv=pool.get_swa_buffer(layer.layer_id).view(torch.uint8),
+            ori_sparse_indices=win_indices,
+            ori_topk_length=win_lengths,
+            ori_block_table=fm.swa_page_table.to(torch.int32),
+            cu_seqlens_q=fm.actual_seq_lengths_q_pa,
+            seqused_q=None,
+            # Reserved by the operator: accepted, not consumed.
+            seqused_ori_kv=fm.actual_seq_lengths_kv,
+            sinks=self._dsv41_attention_sinks(
+                attn_sink, q.device, int(self._dsv4_q_head_num)
+            ),
+            metadata=metadata,
+            quant_mode=1,
+            # ``layer`` is the model's RadixAttention (it carries ``scaling``),
+            # not the MQALayer, which has no ``softmax_scale``.
+            softmax_scale=layer.scaling,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            return_softmax_lse=False,
+        )
+        if compress_ratio > 0:
+            # Only index_source_layer_ids layers own an indexer; consumers in
+            # between reuse the most recent same-ratio source's output.
+            topk = self._dsv41_topk_for_layer(fm, layer.layer_id, compress_ratio)
+            if topk is None:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 ratio-{compress_ratio} attention has no "
+                    f"c{compress_ratio}_topk_indices; the indexer source layer "
+                    "must run before this layer."
+                )
+            if query_tokens is not None:
+                topk = topk[:query_tokens]
+            # Reserved by the operator; derived so the value stays live.
+            kv_lens = getattr(fm, "dsv41_cp_kv_lens", None)
+            if kv_lens is None:
+                kv_lens = forward_batch.seq_lens
+            compressed_lens = (kv_lens // compress_ratio).to(torch.int32)
+            cmp_kv = pool.get_compress_buffer(layer.layer_id, False).view(torch.uint8)
+            cmp_bt = getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
+            attn_kwargs.update(
+                cmp_kv=cmp_kv,
+                cmp_sparse_indices=topk.view(-1, 1, topk.shape[-1]).to(torch.int32),
+                cmp_block_table=cmp_bt,
+                # Reserved by the operator.
+                seqused_cmp_kv=compressed_lens,
+                # One length per query row, from the position, capped by
+                # index_topk; the trailing -1 pad is skipped by the operator.
+                # Refreshed by the metadata pass (see _dsv41_cmp_topk_length);
+                # capture reads the zero-length seeding, which skips the side.
+                cmp_topk_length=getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
+            )
+        # The DSL attention is caller-allocated: pass the output and the
+        # (unused, empty) softmax-lse tensors explicitly.
+        attn_out = torch.empty(
+            attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
+        )
+        lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
+        _dsv41_mqsmla_ops().mixed_quant_sparse_flash_mla_dsl(
+            attention_q, out=attn_out, lse=lse, **attn_kwargs
+        )
         if attn_out.shape[0] < q.shape[0]:
             attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
         return attn_out
@@ -3456,12 +3553,34 @@ class LowRatioCompressAscendBackendMixin:
                 )
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
             return
-        # The A5 attention side has no dispatch tables (FlashMLA reads the
-        # fm geometry buffers directly); only the QLI metadata needs probing.
+        # MQSMLA needs stable attention dispatch buffers across decode replays.
         ds41 = _ds41_ops()
         cu_seqlens_q = (
             torch.arange(bs + 1, dtype=torch.int32, device=device) * tokens_per_req
         )
+        if not self.use_dsv41_flashmla:
+            probe_cmp_lengths = torch.zeros((t, 1), dtype=torch.int32, device=device)
+            for ratio in (0, *self._dsv41_low_ratios()):
+                attention_type = "win" if ratio == 0 else f"c{ratio}a"
+                probe = _dsv41_mqsmla_ops().mixed_quant_sparse_flash_mla_metadata_dsl(
+                    ori_topk_length=metadata.dsv41_win_topk_length,
+                    cmp_topk_length=probe_cmp_lengths,
+                    cu_seqlens_q=cu_seqlens_q,
+                    num_heads_q=int(self._dsv4_q_head_num),
+                    num_heads_kv=1,
+                    head_dim=int(self._dsv4_head_dim),
+                    quant_mode=1,
+                    layout_q="TND",
+                    layout_kv="PA_BBND",
+                    has_ori_kv=True,
+                    has_cmp_kv=ratio > 0,
+                )
+                key = f"kernel_metadata_{attention_type}"
+                buf = self.graph_metadata.get(key)
+                if buf is None or buf.shape != probe.shape:
+                    buf = torch.zeros_like(probe)
+                    self.graph_metadata[key] = buf
+                metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
         for ratio in self._dsv41_low_ratios():
             probe = ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
@@ -3801,16 +3920,22 @@ class DeepseekV4AscendAttnBackend(
         # target backend keeps it on).
         if self._dsv4_is_v41_model:
             self.needs_cpu_seq_lens = False
+        self.use_dsv41_flashmla = (
+            self._dsv4_has_low_ratio
+            and is_npu_arch35()
+            and not self.token_to_kv_pool.v41_uses_mqsmla
+        )
         if self._dsv4_has_low_ratio:
             if is_npu_arch35():
-                # FlashMLA fixes its per-CTA query-head count at 64/128 and does
-                # not shard query heads over TP.
                 assert self._dsv4_q_head_num == 64, (
                     "DeepSeek-V4.1 on NPU needs all 64 query heads on every rank "
                     f"(got {self._dsv4_q_head_num}): check num_attention_heads and "
                     "the attention TP size."
                 )
-                _dsv41_flashmla_failfast()
+                if self.use_dsv41_flashmla:
+                    _dsv41_flashmla_failfast()
+                else:
+                    _dsv41_mqsmla_ops()
             else:
                 try:
                     _dsv41_a3_ops()
@@ -6005,6 +6130,12 @@ class DeepseekV4AscendAttnBackend(
                 "DSV4 prefill graph does not support TBO; disable "
                 "--enable-two-batch-overlap or --cuda-graph-backend-prefill=breakable."
             )
+        if self.use_dsv41_flashmla:
+            raise RuntimeError(
+                "The V4.1 A5 FlashMLA prefill gather has data-dependent shapes "
+                "(dedup + segment tables); breakable prefill graphs are not "
+                "supported for it."
+            )
         # The late-layer tail runs from one eager break.  Build its metadata
         # with the bucket-sized scatter buffer captured into the graph, so the
         # replay refresh writes the live tail rows into the same addresses.
@@ -6171,12 +6302,9 @@ class DeepseekV4AscendAttnBackend(
         if getattr(fm, "kernel_metadata", None) is None:
             fm.kernel_metadata = {}
         if self._dsv4_has_low_ratio:
-            if is_npu_arch35():
-                # Segment-scoped: the prefill gather cache is rebuilt per
-                # forward, keyed by the source layer's QLI output.
+            if self.use_dsv41_flashmla:
+                # FlashMLA shares one gathered KV workspace per source layer.
                 self._dsv41_prefill_gather.clear()
-            # V4.1 metadata comes from the ds41 operators (QLI/QSLI) plus the
-            # FlashMLA geometry refresh.
             return self._dsv41_attention_kernel_metadata(
                 forward_batch
             ) | self._dsv41_index_kernel_metadata(forward_batch)

@@ -80,8 +80,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
-from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool
-from sglang.srt.hardware_backend.npu.dsv4 import dsv41_flashmla_kv
+from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool, dsv41_flashmla_kv
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
@@ -119,6 +118,10 @@ class _Ds41Stub(ModuleType):
         self.indexer_prologue_k_dsl = MagicMock()
 
     @staticmethod
+    def mixed_quant_sparse_flash_mla_metadata_dsl(*args, **kwargs):
+        return torch.zeros(48, dtype=torch.int32)
+
+    @staticmethod
     def quant_lightning_indexer_metadata_dsl(*args, **kwargs):
         # QLI metadata is a fixed 1024 int32.
         return torch.zeros(1024, dtype=torch.int32)
@@ -137,6 +140,9 @@ dsv4_backend._ds41_ops = lambda: DS41
 
 def setUpModule():
     # DS41 mocks the packed A5 ABI, regardless of the machine collecting the suite.
+    unittest.enterModuleContext(
+        patch.object(dsv4_backend, "_dsv41_mqsmla_ops", return_value=DS41)
+    )
     for module in (dsv4_backend, dsv4_memory_pool):
         unittest.enterModuleContext(
             patch.object(module, "is_npu_arch35", return_value=True)
@@ -146,6 +152,7 @@ def setUpModule():
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
     backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
     backend._dsv4_compress_ratios = (0,) + tuple(ratios)
+    backend.use_dsv41_flashmla = True
     backend._dsv4_unique_compress_ratios = list(
         dict.fromkeys(backend._dsv4_compress_ratios)
     )
@@ -370,6 +377,7 @@ class TestPoolFactory(unittest.TestCase):
         self must be of the real class (a plain namespace cannot carry it)."""
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
         pool.compression_ratios = tuple(compression_ratios)
+        pool._v41_mqsmla_kv = False
         for key, value in extra.items():
             setattr(pool, key, value)
         return pool
@@ -391,6 +399,26 @@ class TestPoolFactory(unittest.TestCase):
                 DSV4NPUTokenToKVPool._window_kv_layout(fake_v4),
                 NPUDSV4KVLayout.V4_BF16,
             )
+
+    def test_breakable_layout_uses_bf16_scales_and_distinct_pd_tags(self):
+        pool = self._pool(
+            (0, 1, 2),
+            _v41_mqsmla_kv=True,
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            uniform_fp8=False,
+        )
+        self.assertTrue(pool.v41_uses_mqsmla)
+        self.assertEqual(pool._window_kv_layout().kv_info(448, 64)[0], 544)
+        self.assertEqual(pool.compressed_kv_layout(2).kv_info(448, 64)[0], 320)
+        graph_layout = pool.pd_kv_layout()
+        pool._v41_mqsmla_kv = False
+        eager_layout = pool.pd_kv_layout()
+        self.assertFalse(pool.v41_uses_mqsmla)
+        self.assertIn(":544B", graph_layout)
+        self.assertIn(":320B", graph_layout)
+        self.assertIn(":528B", eager_layout)
+        self.assertIn(":288B", eager_layout)
 
     def test_pinned_generation_overrides_the_ratio_list(self):
         # A draft worker pins the V4 generation while its ratio list is empty:
@@ -2778,6 +2806,7 @@ class TestDs41OperatorResolver(unittest.TestCase):
 
 def _v41_prefill_backend():
     backend = _low_ratio_backend()
+    backend.use_dsv41_flashmla = False
     backend.device = "cpu"
     # Full request-pool rows, matching the eager extend block-table width.
     backend.req_to_token_pool = SimpleNamespace(row_width=512)
