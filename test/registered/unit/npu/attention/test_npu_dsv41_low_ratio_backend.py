@@ -3055,9 +3055,7 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         )
         seed.late_layer_tail = object()
 
-        Dsv41PrefillGraphMetadata.allocate(
-            backend=backend, seed=seed, num_tokens=8
-        )
+        Dsv41PrefillGraphMetadata.allocate(backend=backend, seed=seed, num_tokens=8)
 
         self.assertIsNone(seed.late_layer_tail)
 
