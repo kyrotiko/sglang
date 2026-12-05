@@ -204,6 +204,7 @@ from sglang.srt.models.deepseek_v4_platform_stage import (
 from sglang.srt.models.deepseek_v4_replay_tail import (
     DecoderReplayTail,
     bcg_tail_kv_store,
+    bcg_tail_npu_kv_store,
     in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
@@ -2912,11 +2913,14 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
+            if in_replay_tail_graph():
+                bcg_tail_npu_kv_store(self.layer_id, kv_for_cache)
+            else:
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
             kv = None
             if q_out is not None:
                 q_out.copy_(q)
@@ -3380,13 +3384,13 @@ class MQALayer(MqaAttentionBase):
                     # TRT-LLM returns BF16 even with FP8 queries.
                     dtype=x.dtype,
                 )
-                # NPU backends refresh capacity-sized metadata before each
-                # replay, so the attention can stay inside the captured
-                # segment.  Every other platform keeps ending the segment.
+                # Tail Indexer outputs are produced at eager breaks and read
+                # through live metadata. A captured reader would keep an old address.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
                     if _is_npu
                     and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and not in_replay_tail_graph()
                     else bcg_deepseek_v4_attention_with_output
                 )
                 attention_with_output(

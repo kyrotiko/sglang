@@ -51,7 +51,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     enable_breakable_cuda_graph,
-    get_breakable_capture_recorder,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     get_tc_piecewise_forward_context,
@@ -60,7 +59,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
-    bucket_body_batch,
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
@@ -127,6 +125,17 @@ def _tail_kv_store(attention, x, positions, qkv_a) -> None:
 bcg_tail_kv_store = eager_on_graph(True)(_tail_kv_store)
 
 
+@eager_on_graph
+def bcg_tail_npu_kv_store(layer_id: int, swa_k: torch.Tensor) -> None:
+    # The graph produces normalized, roped KV but the live request owns its slots.
+    batch = get_tc_piecewise_forward_context().forward_batch
+    num_rows = batch.global_num_token_non_padded_cpu
+    if num_rows:
+        get_attn_backend().store_cache(
+            layer_id=layer_id, swa_k=swa_k[:num_rows], forward_batch=batch
+        )
+
+
 def _flatten_state(state: HcState):
     """The state's row tensors, whether ``pre`` is among them, and the inverse.
     The normed input and mix stats are dropped (the first tail layer rebuilds
@@ -163,22 +172,30 @@ class DecoderReplayTail:
 
     @classmethod
     def maybe_create(cls, model: torch.nn.Module) -> Optional[DecoderReplayTail]:
-        max_rows = envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
-        if not (
-            model.tail_writes_source_kv
-            and (is_cuda() or is_npu())
-            and max_rows > 0
-            # Borrowed graph-pool storage forbids capturing mid-serving.
-            and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
-        ):
+        if not model.tail_writes_source_kv or not (is_cuda() or is_npu()):
             return None
         from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
 
+        max_rows = (
+            0
+            if envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+            else envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
+        )
+        if is_npu() and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
+            # Keep the outer graph's live tail break even when its inner graph
+            # is disabled. Capture only the exact, unpadded SWA window on NPU.
+            max_rows = (
+                min(max_rows, SWA_WINDOW)
+                if model.config.model_type == "deepseek_v41"
+                else 0
+            )
+        elif max_rows <= 0:
+            return None
         return cls(
             model=model,
             layer_ids=range(model.late_layer_start, model.end_layer),
             row_step=SWA_WINDOW,
-            max_rows=max_rows,
+            max_rows=max(0, max_rows),
         )
 
     @staticmethod
@@ -297,8 +314,6 @@ class DecoderReplayTail:
         )
 
         if is_npu():
-            # The NPU tail graph replays any row bucket, so the CUDA capture
-            # threshold (and its fixed capture cost) does not apply.
             return (
                 tail.cp_metadata is None
                 and get_attn_backend().token_to_kv_pool.request_window is None
@@ -357,37 +372,14 @@ class DecoderReplayTail:
                 ids = inputs[num_state + 2]
             else:
                 ids = None if ids_global is None else ids_global[: rows * layout]
-            backend = get_attn_backend()
-            tail_state = None
-            saved_meta = saved_loc = None
-            body_context = nullcontext()
-            if is_npu():
-                # Every tensor the captured tail reads by address lives on the
-                # per-rows metadata; capture just points the backend at it.
-                tail_state = backend.enter_tail_graph_metadata(
-                    rows, refresh=get_breakable_capture_recorder() is None
-                )
-                if tail_state is not None:
-                    saved_meta = backend.forward_metadata
-                    saved_loc = batch.out_cache_loc
-                    backend.forward_metadata = tail_state.metadata
-                    # The KV write reads the fixed capacity row slots.
-                    batch.out_cache_loc = tail_state.out_loc_scratch
-                body_context = bucket_body_batch(batch)
-            try:
-                with body_context:
-                    residual, pre, aux = self._layer_stack(
-                        rebuild(inputs[:num_state]),
-                        positions=inputs[num_state],
-                        input_ids=inputs[num_state + 1],
-                        input_ids_global=ids,
-                        forward_batch=batch,
-                        capture_dspark=capture_dspark,
-                    )
-            finally:
-                if tail_state is not None:
-                    backend.forward_metadata = saved_meta
-                    batch.out_cache_loc = saved_loc
+            residual, pre, aux = self._layer_stack(
+                rebuild(inputs[:num_state]),
+                positions=inputs[num_state],
+                input_ids=inputs[num_state + 1],
+                input_ids_global=ids,
+                forward_batch=batch,
+                capture_dspark=capture_dspark,
+            )
             return [residual, pre, *aux]
 
         @contextmanager
@@ -413,45 +405,27 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
-        backend = get_attn_backend()
-        saved_meta = None
-        if is_npu():
-            # Refresh the fixed metadata of the bucket this step replays; the
-            # captured tail and its eager source breaks read it by address.
-            bucket_from = positions.shape[0] if dp_rows is None else max(dp_rows)
-            rows = self.runner.bucket_rows(bucket_from)
-            if rows is None:
-                return None
-            tail_state = backend.prepare_tail_graph_metadata(rows)
-            if tail_state is None:
-                return None
-            saved_meta = backend.forward_metadata
-            backend.forward_metadata = tail_state.metadata
-        try:
-            outputs = self.runner.run(
-                key=(capture_dspark, has_pre, layout, gather_ids),
-                live=live,
-                forward_batch=forward_batch,
-                body=body,
-                context=self._break_context,
-                batch_scope=dp_layout,
-                bucket_from=None if dp_rows is None else max(dp_rows),
-                out_rows=out_rows,
-                # mHC tail inputs contain the whole attention-DP sequence before
-                # any MoE transport, including when attention TP shards its inputs.
-                global_num_rows=(
-                    positions.shape[0]
-                    if forward_batch.attn_tp_sequence_sharded
-                    and forward_batch.global_num_token_non_padded is not None
-                    and forward_batch.moe_num_token_non_padded()
-                    is forward_batch.global_num_token_non_padded
-                    else None
-                ),
-                may_capture=may_capture,
-            )
-        finally:
-            if is_npu():
-                backend.forward_metadata = saved_meta
+        outputs = self.runner.run(
+            key=(capture_dspark, has_pre, layout, gather_ids),
+            live=live,
+            forward_batch=forward_batch,
+            body=body,
+            context=self._break_context,
+            batch_scope=dp_layout,
+            bucket_from=None if dp_rows is None else max(dp_rows),
+            out_rows=out_rows,
+            # mHC tail inputs contain the whole attention-DP sequence before
+            # any MoE transport, including when attention TP shards its inputs.
+            global_num_rows=(
+                positions.shape[0]
+                if forward_batch.attn_tp_sequence_sharded
+                and forward_batch.global_num_token_non_padded is not None
+                and forward_batch.moe_num_token_non_padded()
+                is forward_batch.global_num_token_non_padded
+                else None
+            ),
+            may_capture=may_capture,
+        )
         if outputs is None:
             return None
         residual, pre, *aux = outputs
@@ -757,10 +731,6 @@ def _enter_eager_tail_in_prefill_graph(
     """Switches onto exact-row tail metadata; returns the exit state and the
     batch the tail runs on (the dummy batch during the graph warmup)."""
     forward_batch = _unpadded_batch(backend.prefill_graph_replay_batch or graph_batch)
-    if is_npu():
-        # The row-bucket graphs rebuild their fixed metadata from the pristine
-        # batch, before enter swaps in the tail rows.
-        backend.begin_tail_graph_step(copy.copy(forward_batch))
     held = backend.tail_forward_metadata
     backend.tail_forward_metadata = backend._build_late_layer_tail_metadata(
         forward_batch
@@ -787,8 +757,10 @@ def _tail_layers_in_prefill_graph(
     input_ids: torch.Tensor,
     input_ids_global: torch.Tensor,
 ) -> None:
-    # Its row-bucket graphs capture behind TP-group barriers, on every device.
-    note_rank_barrier_in_prefill_graph()
+    npu_tail = is_npu()
+    # Tail captures use TP-group barriers, so the startup prime runs them jointly.
+    if tail_layers.runner.max_rows:
+        note_rank_barrier_in_prefill_graph()
     backend = get_attn_backend()
     saved, forward_batch = _enter_eager_tail_in_prefill_graph(
         backend, get_tc_piecewise_forward_context().forward_batch, source_kv_layer_id
@@ -836,27 +808,39 @@ def _tail_layers_in_prefill_graph(
         )
         # Capture stream and pool are busy while the prefill graphs capture.
         runner = tail_layers.runner
+        tail_counts = dp_rows if dp_rows is not None else [num_rows]
         outputs = None
         if (
             not get_flags().dp.capturing_prefill_graph
             and runner.warm
             and tail_layers._can_capture_moe_bound(forward_batch)
-            and runner.bucket_rows(max(dp_rows) if dp else num_rows) is not None
+            and runner.bucket_rows(max(tail_counts)) is not None
+            # NPU breaks use live, unpadded KV and attention metadata. Decide
+            # from the shared counts so all ranks use the same collective path.
+            and (not npu_tail or all(rows == runner.row_step for rows in tail_counts))
         ):
             outputs = tail_layers.run(
                 **kwargs, may_capture=get_flags().dp.every_rank_reaches_rank_barrier
             )
             if outputs is None:
                 tail_layers._log_uncaptured_break(num_rows)
+        tail_replayed = outputs is not None
         if outputs is None:
             outputs = tail_layers._run_layers_eagerly(**kwargs)
         residual, pre, aux = outputs
         tail_layers._write_bridge(
             bridge_key, block_rows, bridge, outputs=[residual, pre, *aux]
         )
+        if (
+            npu_tail
+            and envs.SGLANG_LOG_FORWARD_ITERS.get()
+            and get_parallel().tp_rank == 0
+            and backend.prefill_graph_replay_batch is not None
+        ):
+            logger.info(
+                "Prefill tail rows=%d, tail cuda graph: %s", num_rows, tail_replayed
+            )
     finally:
-        if is_npu():
-            backend.end_tail_graph_step()
         backend.exit_late_layer_tail(saved, forward_batch)
         backend.prefill_graph_replay_batch = None
 

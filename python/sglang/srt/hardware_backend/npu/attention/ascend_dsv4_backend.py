@@ -3870,10 +3870,6 @@ class DeepseekV4AscendAttnBackend(
         self.prefill_graph_late_layer_saved: Optional[tuple] = None
         self._prefill_graph_tail_bucket_rows: Optional[int] = None
         self._bcg_tail_scatter: dict = {}
-        # Tail row-bucket graphs: one fixed metadata object per row bucket,
-        # refreshed in place at every replay of that bucket.
-        self._tail_graph_states: dict = {}
-        self._tail_graph_live_batch: Optional[ForwardBatch] = None
         # Encoder SWA bounded replay keeps SWA in a per-request row window; the
         # pool creates one only when the feature is resolved on.
         self.request_window = self.token_to_kv_pool.request_window
@@ -5686,81 +5682,6 @@ class DeepseekV4AscendAttnBackend(
         if live < bucket_rows:
             scatter[live:].fill_(bucket_rows)
         return scatter
-
-    def begin_tail_graph_step(self, forward_batch: ForwardBatch) -> None:
-        """Remember the pristine live batch for this step's tail row buckets."""
-        self._tail_graph_live_batch = copy.copy(forward_batch)
-
-    def end_tail_graph_step(self) -> None:
-        self._tail_graph_live_batch = None
-
-    def prepare_tail_graph_metadata(self, rows: int):
-        """Build or refresh the fixed tail metadata for one row bucket.
-
-        The row-bucket graph captures the tail layers at ``rows`` rows; every
-        tensor they read by address lives on this object, so replay refreshes
-        it in place instead of handing the graph a fresh metadata.
-        """
-        batch = self._tail_graph_live_batch
-        if batch is None:
-            return None
-        if self._prefill_graph_metadata_cls() is not Dsv41PrefillGraphMetadata:
-            # The V4 protocol has no capacity row-slot scratch to refresh; keep
-            # its tail on the eager break.
-            return None
-        state = self._tail_graph_states.get(rows)
-        if state is None:
-            seed = self._build_late_layer_tail_metadata(batch)
-            if seed is None:
-                return None
-            state = self._prefill_graph_metadata_cls().allocate(
-                backend=self, seed=seed, num_tokens=rows
-            )
-            self._tail_graph_states[rows] = state
-        # A separate build: allocate() binds the seed to the fixed buffers.
-        live = self._build_late_layer_tail_metadata(batch)
-        if live is None:
-            return None
-        view = self._tail_graph_padded_batch(live, rows)
-        if view is None:
-            return None
-        state.refresh(backend=self, live=live, forward_batch=view)
-        return state
-
-    def _tail_graph_padded_batch(self, live, rows: int):
-        """The live tail view with positions and write slots padded to ``rows``."""
-        tail = live.late_layer_tail
-        if tail is None or live.full_out_cache_loc is None:
-            return None
-        positions = tail.positions.reshape(-1)
-        out_loc = live.full_out_cache_loc.reshape(-1)
-        n = min(int(positions.numel()), int(out_loc.numel()), rows)
-        if n <= 0:
-            return None
-        view = copy.copy(self._tail_graph_live_batch)
-        view.positions = torch.zeros(
-            rows, dtype=positions.dtype, device=positions.device
-        )
-        view.out_cache_loc = torch.zeros(
-            rows, dtype=out_loc.dtype, device=out_loc.device
-        )
-        view.positions[:n].copy_(positions[:n])
-        view.out_cache_loc[:n].copy_(out_loc[:n])
-        view.global_num_token_non_padded_cpu = n
-        return view
-
-    def enter_tail_graph_metadata(self, rows: int, *, refresh: bool):
-        """Point the backend at this bucket's fixed tail metadata, or None."""
-        if self._tail_graph_live_batch is None:
-            return None
-        if refresh:
-            return self.prepare_tail_graph_metadata(rows)
-        state = self._tail_graph_states.get(rows)
-        if state is None:
-            raise RuntimeError(
-                f"DSV4 tail graph bucket metadata missing at capture: rows={rows}"
-            )
-        return state
 
     @staticmethod
     def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):

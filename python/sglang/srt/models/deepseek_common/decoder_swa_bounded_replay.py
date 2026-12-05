@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.layers.dp_attention import DpPaddingMode, set_dp_buffer_len_from_batch
-from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
-    get_tc_piecewise_forward_context,
-)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import async_h2d
 
@@ -120,25 +116,3 @@ def exit_late_layer_dp(forward_batch: ForwardBatch, saved: tuple) -> None:
         fb.num_token_non_padded,
     ) = saved
     set_dp_buffer_len_from_batch(fb)
-
-
-@contextmanager
-def bucket_body_batch(forward_batch: ForwardBatch):
-    """Run a row-bucket graph body with the piecewise batch set to its batch.
-
-    NPU's attention custom op and eager breaks size their rows from the
-    piecewise-batch host count.  Inside a bucket graph that count must be the
-    bucket: the shape the fixed metadata and the captured attention were
-    recorded for.  The runner scopes the breaks with the live step batch, so
-    the body re-points the context at the batch it actually runs.
-    """
-    context = get_tc_piecewise_forward_context()
-    if context is None or context.forward_batch is forward_batch:
-        yield
-        return
-    saved = context.forward_batch
-    context.forward_batch = forward_batch
-    try:
-        yield
-    finally:
-        context.forward_batch = saved
