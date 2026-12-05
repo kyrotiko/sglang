@@ -3409,7 +3409,12 @@ class MQALayer(MqaAttentionBase):
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim), dtype=x.dtype
                 )
-                bcg_dsv41_npu_tail_attention(
+                run_tail_attention = (
+                    _npu_tail_attention
+                    if attn_backend.tail_attention_uses_fixed_metadata
+                    else bcg_dsv41_npu_tail_attention
+                )
+                run_tail_attention(
                     self,
                     attn_q,
                     tail_attention.swa_k,

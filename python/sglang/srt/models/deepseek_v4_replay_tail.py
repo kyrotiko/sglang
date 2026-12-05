@@ -338,6 +338,7 @@ class DecoderReplayTail:
         dp_rows: Optional[List[int]] = None,
         out_rows: Optional[int] = None,
         may_capture: bool = True,
+        capture_attention: bool = False,
     ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]]:
         """Returns views of graph buffers valid until the next replay, cut to
         ``out_rows`` rows. Under DP every rank replays the bucket of the largest
@@ -366,7 +367,11 @@ class DecoderReplayTail:
             else None
         )
 
+        fixed_tail = None
+
         def body(inputs: List[torch.Tensor], batch: ForwardBatch):
+            if fixed_tail is not None:
+                fixed_tail.clear_tail_index_outputs()
             rows = inputs[0].shape[0]
             if not gather:
                 ids = inputs[num_state + 2]
@@ -405,13 +410,37 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
+        key = (capture_dspark, has_pre, layout, gather_ids, capture_attention)
+        if capture_attention:
+            backend = get_attn_backend()
+
+            @contextmanager
+            def batch_scope(batch, inputs):
+                nonlocal fixed_tail
+                if fixed_tail is None:
+                    fixed_tail = backend.refresh_prefill_tail_graph_metadata(key)
+                context = get_tc_piecewise_forward_context()
+                saved_batch = context.forward_batch
+                context.forward_batch = batch
+                try:
+                    with (
+                        dp_layout(batch, inputs),
+                        backend.prefill_tail_graph_scope(fixed_tail, batch),
+                    ):
+                        yield
+                finally:
+                    context.forward_batch = saved_batch
+
+        else:
+            batch_scope = dp_layout
+
         outputs = self.runner.run(
-            key=(capture_dspark, has_pre, layout, gather_ids),
+            key=key,
             live=live,
             forward_batch=forward_batch,
             body=body,
             context=self._break_context,
-            batch_scope=dp_layout,
+            batch_scope=batch_scope,
             bucket_from=None if dp_rows is None else max(dp_rows),
             out_rows=out_rows,
             # mHC tail inputs contain the whole attention-DP sequence before
@@ -732,8 +761,14 @@ def _enter_eager_tail_in_prefill_graph(
     batch the tail runs on (the dummy batch during the graph warmup)."""
     forward_batch = _unpadded_batch(backend.prefill_graph_replay_batch or graph_batch)
     held = backend.tail_forward_metadata
-    backend.tail_forward_metadata = backend._build_late_layer_tail_metadata(
-        forward_batch
+    prepared = None
+    if is_npu():
+        prepared = backend.prefill_graph_prepared_tail
+        backend.prefill_graph_prepared_tail = None
+    backend.tail_forward_metadata = (
+        prepared
+        if prepared is not None
+        else backend._build_late_layer_tail_metadata(forward_batch)
     )
     try:
         saved = backend.enter_late_layer_tail(forward_batch)
@@ -810,6 +845,7 @@ def _tail_layers_in_prefill_graph(
         runner = tail_layers.runner
         tail_counts = dp_rows if dp_rows is not None else [num_rows]
         outputs = None
+        capture_attention = False
         if (
             not get_flags().dp.capturing_prefill_graph
             and runner.warm
@@ -819,8 +855,15 @@ def _tail_layers_in_prefill_graph(
             # from the shared counts so all ranks use the same collective path.
             and (not npu_tail or all(rows == runner.row_step for rows in tail_counts))
         ):
+            capture_attention = (
+                npu_tail
+                and not capture_dspark
+                and backend.can_capture_prefill_tail_attention(outer_rows=block_rows)
+            )
             outputs = tail_layers.run(
-                **kwargs, may_capture=get_flags().dp.every_rank_reaches_rank_barrier
+                **kwargs,
+                may_capture=get_flags().dp.every_rank_reaches_rank_barrier,
+                capture_attention=capture_attention,
             )
             if outputs is None:
                 tail_layers._log_uncaptured_break(num_rows)
@@ -838,7 +881,10 @@ def _tail_layers_in_prefill_graph(
             and backend.prefill_graph_replay_batch is not None
         ):
             logger.info(
-                "Prefill tail rows=%d, tail cuda graph: %s", num_rows, tail_replayed
+                "Prefill tail rows=%d, tail cuda graph: %s, tail attention in graph: %s",
+                num_rows,
+                tail_replayed,
+                tail_replayed and capture_attention,
             )
     finally:
         backend.exit_late_layer_tail(saved, forward_batch)

@@ -43,6 +43,7 @@ the runner's admission sends those batches to the eager path.
 from __future__ import annotations
 
 import abc
+import copy
 from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
@@ -135,14 +136,19 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         template only fixes the shared lifecycle and returns the container the
         runner stashes per shape key.
         """
+        state = cls._allocate_buffers(backend=backend, seed=seed, num_tokens=num_tokens)
+        state.fill(backend=backend, live=seed, forward_batch=None)
+        state._bind(seed)
+        return state
+
+    @classmethod
+    def _allocate_buffers(cls, *, backend, seed, num_tokens):
         state = cls()
         state.metadata = seed
         state.num_tokens = num_tokens
         state.max_reqs = MAX_PREFILL_GRAPH_REQS
         state._allocate_sequence_scalars(backend)
         state._allocate_fields(backend=backend, seed=seed)
-        state.fill(backend=backend, live=seed, forward_batch=None)
-        state._bind(seed)
         return state
 
     def refresh(
@@ -465,6 +471,64 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.cmp_topk_length = {}
         self.index_page_tables = {}
         self.swa_shared_with_full = False
+
+    @classmethod
+    def allocate_exact_tail(cls, *, backend, live: ForwardMetadata):
+        state = cls._allocate_buffers(
+            backend=backend,
+            seed=copy.copy(live),
+            num_tokens=live.late_layer_tail.positions.numel(),
+        )
+        state._bind(state.metadata)
+        state.metadata.seq_lens = state.actual_kv
+        state.metadata.extend_seq_lens = state.seqused
+        state.metadata.full_out_cache_loc = state.out_loc_scratch
+        state.metadata.dsv41_win_floor = state.win_floor
+        state.live_mask.fill_(True)
+        return state
+
+    def clear_tail_index_outputs(self) -> None:
+        # Recording must bind the new producer outputs, not the warmup's.
+        self.topk_by_layer.clear()
+        self.metadata.c1_topk_indices = None
+        self.metadata.c2_topk_indices = None
+        self.metadata.dsv41_candidate_blocks = None
+
+    def refresh_exact_tail(self, live: ForwardMetadata) -> None:
+        # These dispatch tables describe the exact query shape, not an outer
+        # bucket rounded up from it. Only addresses change in the device ABI.
+        tail = live.late_layer_tail
+        if tail.extend_seq_lens_cpu != [self.num_tokens]:
+            raise RuntimeError("DSV4.1 tail graph requires one exact-length request")
+        self._copy_sequence_scalars(live)
+        self.positions_token.copy_(tail.positions)
+        self.out_loc_scratch.copy_(live.full_out_cache_loc)
+        self.swa_loc.copy_(tail.swa_out_cache_loc)
+        self.win_floor.copy_(live.dsv41_win_floor)
+        self.win_sparse_indices.copy_(live.dsv41_win_sparse_indices)
+        self.win_topk_length.copy_(live.dsv41_win_topk_length)
+        _copy_table(self.full_block_table, live.block_tables, "tail full block table")
+        if not self.swa_shared_with_full:
+            _copy_table(self.swa_page_table, live.swa_page_table, "tail SWA page table")
+        _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
+        for ratio in self.ratios:
+            self.positions[ratio].copy_(
+                getattr(live, f"positions_cmp_padding_c{ratio}")
+            )
+            self.locs[ratio].copy_(getattr(live, f"c{ratio}_loc"))
+            self.cmp_topk_length[ratio].copy_(
+                getattr(live, f"dsv41_cmp_topk_length_c{ratio}")
+            )
+            _copy_table(
+                self.index_page_tables[ratio],
+                getattr(live, f"c{ratio}_index_page_table"),
+                f"tail c{ratio} index page table",
+            )
+        for key, dst in self.kernel_metadata.items():
+            src = live.kernel_metadata.get(key)
+            if src is None or src.shape != dst.shape or src.dtype != dst.dtype:
+                raise RuntimeError(f"DSV4.1 tail graph dispatch ABI changed for {key}")
+        self._copy_kernel_metadata(live.kernel_metadata, strict=True)
 
     def _allocate_fields(self, *, backend, seed: ForwardMetadata) -> None:
         self.ratios = list(backend._dsv41_low_ratios())

@@ -370,6 +370,7 @@ class TestNPUDecoderTailGraph(CustomTestCase):
         backend = SimpleNamespace(
             forward_metadata=SimpleNamespace(late_layer_tail=tail),
             prefill_graph_replay_batch=forward_batch,
+            can_capture_prefill_tail_attention=lambda **kwargs: False,
             exit_late_layer_tail=lambda *args: None,
         )
         runner = RowBucketGraphRunner(row_step=128, max_rows=128, label="test")

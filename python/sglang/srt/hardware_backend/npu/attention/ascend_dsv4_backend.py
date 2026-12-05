@@ -3867,6 +3867,9 @@ class DeepseekV4AscendAttnBackend(
         # held scatter buffer maps the bucket-sized tail block back into the
         # extend layout; the captured scatter reads it by address.
         self.prefill_graph_replay_batch: Optional[ForwardBatch] = None
+        self.prefill_graph_prepared_tail: Optional[ForwardMetadata] = None
+        self._prefill_tail_graph_metadata: dict[tuple, Dsv41PrefillGraphMetadata] = {}
+        self.tail_attention_uses_fixed_metadata = False
         self.prefill_graph_late_layer_saved: Optional[tuple] = None
         self._prefill_graph_tail_bucket_rows: Optional[int] = None
         self._bcg_tail_scatter: dict = {}
@@ -5488,20 +5491,21 @@ class DeepseekV4AscendAttnBackend(
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
         self._refresh_dsv4_graph_replay(ctx)
 
+    def _init_cycle_state_block_table(self, forward_batch: ForwardBatch) -> None:
+        # Ratio-2 compressors address one cycle bank per request on A3 and A5.
+        self.forward_metadata.dsv4_cycle_state_block_table = (
+            _build_cycle_state_block_table(forward_batch.req_pool_indices)
+            if 2 in self._dsv4_compress_ratios
+            else None
+        )
+
     def _build_npu_compress_metadata(self, forward_batch: ForwardBatch) -> None:
         """Eager compress-metadata dispatch: shared fm fields first, then the
         compression-owning generation's builder."""
         fm = self.forward_metadata
         forward_mode = forward_batch.forward_mode
         is_decode = forward_mode.is_decode()
-        # C2 addresses one cycle bank per request; build it whenever the ratio
-        # is present -- A5's ds41.compressor (CYCLE cache mode) and A3's
-        # _dsv41_a3_compressor both consume the table.
-        fm.dsv4_cycle_state_block_table = (
-            _build_cycle_state_block_table(forward_batch.req_pool_indices)
-            if 2 in self._dsv4_compress_ratios
-            else None
-        )
+        self._init_cycle_state_block_table(forward_batch)
         fm.dsv4_explicit_state_block_tables = {}
         fm.dsv4_max_input_capacity = 1 if is_decode else None
         if self._dsv4_has_c4 or self._dsv4_has_c128:
@@ -5519,7 +5523,14 @@ class DeepseekV4AscendAttnBackend(
         self._build_low_ratio_compress_metadata(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
-        self.forward_metadata = self._build_npu_forward_metadata(forward_batch)
+        self._init_extend_and_tail_metadata(forward_batch)
+
+    def _init_extend_and_tail_metadata(
+        self, forward_batch: ForwardBatch, *, for_prefill_graph_refresh: bool = False
+    ) -> None:
+        self.forward_metadata = self._build_npu_forward_metadata(
+            forward_batch, for_prefill_graph_refresh=for_prefill_graph_refresh
+        )
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
@@ -5794,8 +5805,12 @@ class DeepseekV4AscendAttnBackend(
         self._activate_request_window()
 
     def _build_npu_forward_metadata(
-        self, forward_batch: ForwardBatch, *, win_floor=None
-    ):
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        win_floor=None,
+        for_prefill_graph_refresh: bool = False,
+    ) -> ForwardMetadata:
         super().init_forward_metadata(forward_batch)
         fm = self.forward_metadata
 
@@ -5955,6 +5970,12 @@ class DeepseekV4AscendAttnBackend(
         self._init_dspark_sparse_metadata(forward_batch)
         if win_floor is not None:
             fm.dsv41_win_floor = win_floor
+        if for_prefill_graph_refresh:
+            # The V4.1 fixed outer graph builds ratio rows and dispatch from
+            # these sequence scalars and page tables, not from eager tensors.
+            self._init_cycle_state_block_table(forward_batch)
+            self._build_seq_metadata_prefill(forward_batch)
+            return fm
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
         if self._dsv4_compress_ratios:
@@ -6004,6 +6025,83 @@ class DeepseekV4AscendAttnBackend(
             .metadata
         )
 
+    @contextmanager
+    def breakable_prefill_replay_scope(self):
+        try:
+            yield
+        finally:
+            self.prefill_graph_replay_batch = None
+            self.prefill_graph_prepared_tail = None
+            self.prefill_graph_late_layer_saved = None
+            self.tail_source_kv_layer_id = None
+
+    def _can_reuse_prefill_tail_metadata(self, state, batch: ForwardBatch) -> bool:
+        # The break's unpadding must not change the view used to plan the tail.
+        return (
+            isinstance(state, Dsv41PrefillGraphMetadata)
+            and is_npu_arch35()
+            and self.enable_decoder_swa_bounded_replay
+            and self.request_window is None
+            and not self._is_dspark_algorithm
+            and batch.logical_forward_mode is ForwardMode.EXTEND
+            and not batch.encoder_swa_replay
+            and batch.batch_size == 1
+            and batch.extend_seq_lens_cpu == [state.num_tokens]
+            and batch.positions.numel() == state.num_tokens
+            and batch.out_cache_loc.numel() == state.num_tokens
+        )
+
+    def can_capture_prefill_tail_attention(self, *, outer_rows: int) -> bool:
+        if not envs.SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION.get():
+            return False
+        batch = self.prefill_graph_replay_batch
+        if batch is None:
+            return False
+        parallel = get_parallel()
+        dp_size = parallel.attn_dp_size
+        # Use exchanged, unpadded counts so peers select the same recording.
+        # A live KV transfer requires the eager path's per-layer wait.
+        return (
+            self.low_ratio_prefill_graph
+            and not self._is_dspark_algorithm
+            and self.request_window is None
+            and self.token_to_kv_pool.layer_transfer_counter is None
+            and dp_size > 1
+            and parallel.tp_size == dp_size == parallel.moe_ep_size
+            and parallel.attn_cp_size == parallel.attn_dcp_size == parallel.pp_size == 1
+            and batch.original_global_num_tokens_cpu == [outer_rows] * dp_size
+            and batch.global_late_layer_tail_graph_compatible
+            and batch.global_late_layer_num_tokens_cpu == [SWA_WINDOW] * dp_size
+        )
+
+    def refresh_prefill_tail_graph_metadata(
+        self, key: tuple
+    ) -> Dsv41PrefillGraphMetadata:
+        live = self.forward_metadata
+        state = self._prefill_tail_graph_metadata.get(key)
+        if state is None:
+            state = Dsv41PrefillGraphMetadata.allocate_exact_tail(
+                backend=self, live=live
+            )
+            self._prefill_tail_graph_metadata[key] = state
+        state.refresh_exact_tail(live)
+        return state
+
+    @contextmanager
+    def prefill_tail_graph_scope(
+        self, state: Dsv41PrefillGraphMetadata, batch: ForwardBatch
+    ):
+        saved = self.forward_metadata, batch.out_cache_loc, batch.seq_lens
+        self.forward_metadata = state.metadata
+        batch.out_cache_loc = state.out_loc_scratch
+        batch.seq_lens = state.actual_kv
+        self.tail_attention_uses_fixed_metadata = True
+        try:
+            yield
+        finally:
+            self.tail_attention_uses_fixed_metadata = False
+            self.forward_metadata, batch.out_cache_loc, batch.seq_lens = saved
+
     def prepare_forward_metadata_for_breakable_cuda_graph_replay(
         self,
         capture_metadata,
@@ -6020,11 +6118,15 @@ class DeepseekV4AscendAttnBackend(
         # live one.
         if forward_batch.can_run_tbo:
             raise RuntimeError("DSV4 prefill graph does not support TBO")
-        # The tail break rebuilds its metadata from this live batch at replay.
-        self.prefill_graph_replay_batch = forward_batch
+        reuse_tail = self._can_reuse_prefill_tail_metadata(state, forward_batch)
         self._prefill_graph_tail_bucket_rows = int(state.num_tokens)
         try:
-            self.init_forward_metadata(forward_batch)
+            if reuse_tail:
+                self._init_extend_and_tail_metadata(
+                    forward_batch, for_prefill_graph_refresh=True
+                )
+            else:
+                self.init_forward_metadata(forward_batch)
         finally:
             self._prefill_graph_tail_bucket_rows = None
         state.refresh(
@@ -6032,9 +6134,11 @@ class DeepseekV4AscendAttnBackend(
             live=self.forward_metadata,
             forward_batch=forward_batch,
         )
-        # The captured object owns every tensor the graph reads; eager
-        # attention breaks read it too, so they see the refreshed values.
         self.forward_metadata = capture_metadata
+        self.prefill_graph_replay_batch = forward_batch
+        self.prefill_graph_prepared_tail = (
+            self.tail_forward_metadata if reuse_tail else None
+        )
 
     def _build_dsv4_prefill_graph_state_table(
         self,

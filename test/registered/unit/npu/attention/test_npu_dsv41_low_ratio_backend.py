@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
@@ -2830,6 +2831,209 @@ def _v41_prefill_batch(*, positions, out_cache_loc, req_index=2):
         batch_size=1,
         req_pool_indices=torch.tensor([req_index], dtype=torch.int32),
     )
+
+
+class TestV41ExactTailGraph(CustomTestCase):
+    def test_replay_reuses_prepared_tail_without_duplicate_dispatch(self):
+        for bucket_rows in (2048, 4096):
+            with self.subTest(bucket_rows=bucket_rows):
+                self._check_prepared_tail_replay(bucket_rows)
+
+    def _check_prepared_tail_replay(self, bucket_rows):
+        from sglang.srt.models import deepseek_v4_replay_tail
+
+        backend = _v41_prefill_backend()
+        backend.enable_decoder_swa_bounded_replay = True
+        backend.request_window = backend.request_window_controller = None
+        backend._bcg_tail_scatter = {}
+        backend.token_to_kv_pool.full_to_swa_index_mapping = None
+        mode = dsv4_backend.ForwardMode.EXTEND
+        pages = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
+        capture = Dsv41PrefillGraphMetadata.allocate(
+            backend=backend,
+            seed=_v41_prefill_seed(
+                num_tokens=bucket_rows, extent=bucket_rows, prefix=0, block_tables=pages
+            ),
+            num_tokens=bucket_rows,
+        )
+        tail_start = bucket_rows - 128
+        dispatch_lengths = []
+
+        def build_metadata(batch, *, win_floor=None, for_prefill_graph_refresh=False):
+            extent = batch.extend_seq_lens_cpu[0]
+            prefix = int(batch.seq_lens_cpu[0]) - extent
+            fm = _v41_prefill_seed(
+                num_tokens=extent, extent=extent, prefix=prefix, block_tables=pages
+            )
+            fm.dsv41_win_floor = win_floor
+            if for_prefill_graph_refresh:
+                fm.kernel_metadata = {}
+            else:
+                dispatch_lengths.append(extent)
+            backend.forward_metadata = fm
+            return fm
+
+        with (
+            patch.object(
+                backend, "_build_npu_forward_metadata", side_effect=build_metadata
+            ),
+            patch.object(dsv4_backend, "late_layer_whole_extend", return_value=None),
+            patch.object(deepseek_v4_replay_tail, "is_npu", return_value=True),
+        ):
+            for prefix, slot in ((0, 128), (bucket_rows, 4096)):
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    logical_forward_mode=mode,
+                    global_num_token_non_padded_cpu=bucket_rows,
+                    batch_size=1,
+                    can_run_tbo=False,
+                    extend_seq_lens_cpu=[bucket_rows],
+                    seq_lens_cpu=torch.tensor([prefix + bucket_rows]),
+                    input_ids=torch.zeros(bucket_rows, dtype=torch.int64),
+                    positions=torch.arange(prefix, prefix + bucket_rows),
+                    out_cache_loc=torch.arange(slot, slot + bucket_rows),
+                    encoder_swa_replay=False,
+                    encoder_swa_row_floor=None,
+                    encoder_swa_compress_rows=None,
+                )
+                with backend.breakable_prefill_replay_scope():
+                    backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+                        capture.metadata, batch
+                    )
+                    prepared = backend.tail_forward_metadata
+                    saved, tail_batch = (
+                        deepseek_v4_replay_tail._enter_eager_tail_in_prefill_graph(
+                            backend, batch, 20
+                        )
+                    )
+                    self.assertIs(backend.forward_metadata, prepared)
+                    self.assertEqual(int(tail_batch.positions[0]), prefix + tail_start)
+                    self.assertEqual(
+                        int(tail_batch.out_cache_loc[0]), slot + tail_start
+                    )
+                    self.assertEqual(
+                        prepared.dsv41_win_floor.tolist(), [prefix + tail_start] * 128
+                    )
+                    scatter = prepared.late_layer_tail.scatter_indices
+                    self.assertEqual(
+                        scatter.tolist(),
+                        list(range(tail_start, bucket_rows))
+                        + [bucket_rows] * tail_start,
+                    )
+                    self.assertIs(scatter, backend._bcg_tail_scatter[bucket_rows])
+                    backend.exit_late_layer_tail(saved, tail_batch)
+                self.assertIsNone(backend.prefill_graph_replay_batch)
+                self.assertIsNone(backend.prefill_graph_prepared_tail)
+        self.assertEqual(dispatch_lengths, [128, 128])
+
+    def test_capture_uses_actual_bucket_and_parallel_geometry(self):
+        backend = _v41_prefill_backend()
+        backend.low_ratio_prefill_graph = True
+        backend.request_window = None
+        backend.token_to_kv_pool.layer_transfer_counter = None
+        with dsv4_backend.envs.SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION.override(True):
+            for bucket_rows, ranks in ((2048, 8), (4096, 8), (2048, 32)):
+                with self.subTest(bucket_rows=bucket_rows, ranks=ranks):
+                    self._check_capture_geometry(backend, bucket_rows, ranks)
+
+    def _check_capture_geometry(self, backend, bucket_rows, ranks):
+        batch = SimpleNamespace(
+            original_global_num_tokens_cpu=[bucket_rows] * ranks,
+            global_late_layer_tail_graph_compatible=True,
+            global_late_layer_num_tokens_cpu=[128] * ranks,
+        )
+        backend.prefill_graph_replay_batch = batch
+        parallel = SimpleNamespace(
+            tp_size=ranks,
+            attn_dp_size=ranks,
+            moe_ep_size=ranks,
+            attn_cp_size=1,
+            attn_dcp_size=1,
+            pp_size=1,
+        )
+        with patch.object(dsv4_backend, "get_parallel", return_value=parallel):
+            self.assertTrue(
+                backend.can_capture_prefill_tail_attention(outer_rows=bucket_rows)
+            )
+            batch.original_global_num_tokens_cpu[-1] = bucket_rows - 128
+            self.assertFalse(
+                backend.can_capture_prefill_tail_attention(outer_rows=bucket_rows)
+            )
+            batch.original_global_num_tokens_cpu[-1] = bucket_rows
+            batch.global_late_layer_num_tokens_cpu[-1] = 64
+            self.assertFalse(
+                backend.can_capture_prefill_tail_attention(outer_rows=bucket_rows)
+            )
+            batch.global_late_layer_num_tokens_cpu[-1] = 128
+            parallel.moe_ep_size = 1
+            self.assertFalse(
+                backend.can_capture_prefill_tail_attention(outer_rows=bucket_rows)
+            )
+
+    def test_exact_tail_replay_updates_bound_inputs_without_rebinding(self):
+        backend = _v41_prefill_backend()
+
+        def live(prefix, slot):
+            fm = _v41_prefill_seed(
+                num_tokens=128,
+                extent=128,
+                prefix=prefix,
+                block_tables=torch.tensor([[slot // 128]], dtype=torch.int32),
+            )
+            fm.full_out_cache_loc = torch.arange(slot, slot + 128)
+            fm.late_layer_tail = SimpleNamespace(
+                extend_seq_lens_cpu=[128],
+                positions=torch.arange(prefix, prefix + 128),
+                swa_out_cache_loc=torch.arange(slot + 128, slot + 256),
+            )
+            fm.dsv41_win_floor = torch.full((128,), prefix, dtype=torch.int32)
+            fm.dsv41_win_sparse_indices = torch.full(
+                (128, 1, 128), prefix, dtype=torch.int32
+            )
+            fm.dsv41_win_topk_length = torch.arange(1, 129, dtype=torch.int32)[:, None]
+            fm.dsv41_cmp_topk_length_c1 = fm.dsv41_win_topk_length + prefix
+            fm.dsv41_cmp_topk_length_c2 = fm.dsv41_cmp_topk_length_c1 // 2
+            fm.c1_index_page_table = fm.block_tables.repeat_interleave(2, dim=1) * 2
+            fm.c2_index_page_table = fm.block_tables
+            fm.kernel_metadata["c1a_qli_metadata"].fill_(prefix)
+            return fm
+
+        first = live(1920, 128)
+        second = live(3968, 512)
+        state = Dsv41PrefillGraphMetadata.allocate_exact_tail(
+            backend=backend, live=first
+        )
+        state.refresh_exact_tail(first)
+        addresses = (
+            state.actual_kv,
+            state.swa_loc,
+            state.kernel_metadata["c1a_qli_metadata"],
+        )
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([4096]), out_cache_loc=second.full_out_cache_loc
+        )
+        backend.forward_metadata = second
+        with (
+            self.assertRaisesRegex(RuntimeError, "abort this capture"),
+            backend.prefill_tail_graph_scope(state, batch),
+        ):
+            self.assertTrue(backend.tail_attention_uses_fixed_metadata)
+            self.assertIs(batch.seq_lens, addresses[0])
+            state.refresh_exact_tail(second)
+            self.assertEqual(batch.seq_lens.tolist(), [4096])
+            self.assertEqual(state.actual_q_pa.tolist(), [0, 128])
+            self.assertEqual(
+                addresses[1].tolist(), second.late_layer_tail.swa_out_cache_loc.tolist()
+            )
+            self.assertEqual(addresses[2][0].item(), 3968)
+            self.assertEqual(state.win_floor.tolist(), [3968] * 128)
+            self.assertEqual(state.full_block_table.tolist(), [[4, 0, 0, 0]])
+            self.assertIsNone(backend.forward_metadata.late_layer_tail)
+            raise RuntimeError("abort this capture")
+        self.assertIs(backend.forward_metadata, second)
+        self.assertIs(batch.out_cache_loc, second.full_out_cache_loc)
+        self.assertIsNotNone(first.late_layer_tail)
+        self.assertFalse(backend.tail_attention_uses_fixed_metadata)
 
 
 class TestV41PrefillGraphMetadata(unittest.TestCase):
