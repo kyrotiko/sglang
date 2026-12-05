@@ -2988,6 +2988,28 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
             state.index_page_tables[1].tolist(), [[6, 7, 8, 9, 10, 11, 12, 13]]
         )
 
+    def test_refresh_honors_the_bounded_replay_window_floor(self):
+        backend, _, state, _, _ = self._allocate()
+        live = _v41_prefill_seed(
+            num_tokens=8,
+            extent=5,
+            prefix=3,
+            block_tables=torch.tensor([[3, 4, 5, 6]], dtype=torch.int32),
+        )
+        # Rows before the floor have no replayed window KV; the fixed window
+        # must be cut there, exactly like the eager tail metadata's.
+        live.dsv41_win_floor = torch.tensor([5, 5, 5, 5, 5], dtype=torch.int64)
+        state.refresh(
+            backend=backend,
+            live=live,
+            forward_batch=_v41_prefill_batch(
+                positions=[3, 4, 5, 6, 7, 0, 0, 0],
+                out_cache_loc=[200, 201, 202, 203, 204],
+            ),
+        )
+        self.assertEqual(state.win_floor.tolist(), [5, 5, 5, 5, 5, 0, 0, 0])
+        self.assertEqual(state.win_topk_length[:, 0].tolist(), [0, 0, 1, 2, 3, 0, 0, 0])
+
     def test_separate_swa_table_stays_distinct_from_the_full_table(self):
         backend, seed, state, _, _ = self._allocate(separate_swa=True)
         self.assertFalse(state.swa_shared_with_full)

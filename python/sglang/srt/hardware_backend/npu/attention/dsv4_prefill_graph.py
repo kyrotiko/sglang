@@ -451,6 +451,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
     swa_loc: torch.Tensor
     win_sparse_indices: torch.Tensor
     win_topk_length: torch.Tensor
+    win_floor: torch.Tensor
     full_block_table: torch.Tensor
     swa_page_table: torch.Tensor
     swa_shared_with_full: bool
@@ -486,6 +487,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         window = max(1, int(backend._dsv4_sliding_window_size))
         self.win_sparse_indices = torch.zeros((num_tokens, 1, window), **int32)
         self.win_topk_length = torch.zeros((num_tokens, 1), **int32)
+        # Bounded replay's earliest readable position per row; zero (no floor)
+        # for the ordinary path, where every window row has KV.
+        self.win_floor = torch.zeros(num_tokens, **int64)
         for ratio in self.ratios:
             capacity = compress_capacity(num_tokens, ratio, max_reqs)
             self.positions[ratio] = torch.zeros(capacity, **int64)
@@ -582,11 +586,15 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 pos_dst=self.positions[ratio],
                 loc_dst=self.locs[ratio],
             )
+        # The floor is the bounded-replay lower bound on each window start; the
+        # eager tail sets it, so the captured tail must read the same rows.
+        _copy_1d(self.win_floor, getattr(live, "dsv41_win_floor", None))
         backend._dsv41_fill_window_buffers(
             positions=self.positions_token,
             live_mask=self.live_mask,
             indices=self.win_sparse_indices,
             lengths=self.win_topk_length,
+            floor=self.win_floor,
         )
         for ratio in self.ratios:
             backend._dsv41_fill_cmp_lengths(
@@ -650,6 +658,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.positions_token.zero_()
         self.out_loc_scratch.zero_()
         self.swa_loc.zero_()
+        self.win_floor.zero_()
         for ratio in self.ratios:
             self.positions[ratio].zero_()
             self.locs[ratio].fill_(backend._DSV41_SLOT_SKIP)
