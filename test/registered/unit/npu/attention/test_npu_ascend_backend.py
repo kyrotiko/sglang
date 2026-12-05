@@ -1189,13 +1189,23 @@ class TestAscendPrefillPageTable(CustomTestCase):
             extend_seq_lens_cpu=[4, 1],
             req_pool_indices=torch.tensor([2, 1]),
         )
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CPU]
-        ) as profiler:
+        with (
+            patch.object(
+                batch.extend_seq_lens,
+                "cpu",
+                side_effect=AssertionError("extend staging must reuse host lengths"),
+            ),
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profiler,
+        ):
             backend.init_forward_metadata(batch)
         ops = {event.name for event in profiler.events()}
         self.assertNotIn("aten::_local_scalar_dense", ops)
         metadata = backend.forward_metadata
+        torch.testing.assert_close(
+            metadata.extend_seq_lens_cpu_int, torch.tensor([4, 1], dtype=torch.int32)
+        )
         self.assertEqual(metadata.block_tables.tolist(), [[10, 11, 12], [5, 6, 7]])
         self.assertEqual(
             metadata.block_tables_swa.tolist(), [[110, 111, 112], [105, 106, 107]]
