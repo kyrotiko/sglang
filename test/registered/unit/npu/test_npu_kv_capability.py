@@ -875,6 +875,34 @@ class TestConfigureInt8KvCacheDtype(CustomTestCase):
         self.assertEqual(self._configure(is_draft_worker=False), ("int8", INT8))
         self.assertEqual(self._configure(is_draft_worker=True), ("int8", INT8))
 
+    def test_a_v41_draft_keeps_its_bf16_compute_dtype(self):
+        """A V4.1 target's C8 record is not readable by its draft worker, which
+        keeps the V4 BF16 layout; the target stays INT8."""
+        v41 = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV4ForCausalLM"],
+                model_type="deepseek_v41",
+                index_topk=2048,
+            )
+        )
+        for is_draft_worker, expected in (
+            (False, ("int8", INT8)),
+            (True, ("auto", torch.bfloat16)),
+        ):
+            with self.subTest(is_draft_worker=is_draft_worker):
+                self.assertEqual(
+                    configure_kv_cache_dtype(
+                        server_args_kv_cache_dtype="int8",
+                        quant_config=None,
+                        model_dtype=torch.bfloat16,
+                        is_draft_worker=is_draft_worker,
+                        is_dflash=False,
+                        speculative_draft_attention_backend="ascend",
+                        model_config=v41,
+                    ),
+                    expected,
+                )
+
 
 def _decode_forward_batch(out_cache_loc):
     mode = SimpleNamespace(

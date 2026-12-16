@@ -126,6 +126,10 @@ import { agentxMi355x } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1-mi3
 
 Overriding them is the most common cause of a disappointing measurement: it leaves the 32-wide ue8m0 blocks on the Triton `_w8a8_block_fp8_matmul` fallback, which dominates the decode step and costs most of the model's bs=1 throughput. If your decode rate looks like a small fraction of what you expected, check the resolved backends first.
 
+### Ascend A3 KV cache
+
+On Ascend A3, DeepSeek-V4.1 stores BF16 main KV by default. `--kv-cache-dtype int8` selects the C8 format: 512 INT8 latent values plus four FP32 per-128 scales at byte offset 512 (528 bytes per row, shared by the sliding-window and compressed pools). The A3 attention path reads the window and compressed sides as two sparse-attention passes and merges their softmax statistics with the sink; the indexer K cache stays BF16, and the DSpark draft keeps BF16 rows, whose footprint is reserved separately when sizing the target pool. Validate accuracy and throughput on your workload before relying on it; `--enable-dsa-cache-layer-split` is not supported with this mode.
+
 ### RTX PRO 6000 (SM120)
 
 The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 and EP8. The cards are connected over PCIe only, without NVLink. The base Flash checkpoint has not been run on this hardware.

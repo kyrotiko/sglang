@@ -52,12 +52,24 @@ needs dynamic INT8 QKV-A and Q-B projection weights, so a draft model with BF16
 weights needs `--speculative-draft-kv-cache-dtype bf16`. A draft that is not a
 DSA model cannot read the record and keeps its KV cache in the compute dtype.
 
-`--kv-cache-dtype int8` is rejected at startup on other platforms, for non-DSA
-models and on arch35 NPUs (use `fp8_e4m3` there). The kernel reading the record
-takes a 64-wide RoPE, and the record keeps its RoPE in BF16 next to a BF16
-query, so a DSA model with another `qk_rope_head_dim` and a `--dtype` other
-than `bfloat16` are rejected as well.
-It is also rejected
+DeepSeek-V4.1 on Ascend A3 also accepts `--kv-cache-dtype int8`. Its 512-wide
+post-RoPE latent is stored in the C8 row format: 512 INT8 values followed by
+four FP32 per-128 scales at byte offset 512 (528 bytes per layer-token,
+shared by the SWA and C1/C2 pools, instead of 1024 in BF16). The A3 reader
+runs the window and compressed sides as two RoPE0 sparse-attention passes and
+merges their softmax statistics with the attention sink; the indexer K cache
+stays BF16, and a DSpark draft worker keeps BF16 rows (priced separately when
+sizing the target pool). This mode is rejected with other latent widths,
+non-BF16 model dtype, arch35 or non-NPU platforms, and
+`--enable-dsa-cache-layer-split`.
+
+`--kv-cache-dtype int8` is rejected at startup on other platforms, for models
+other than DSA (on A2) and DeepSeek-V4.1 (on A3), and on arch35 NPUs (use
+`fp8_e4m3` there). The DSA kernel reading the record takes a 64-wide RoPE, and
+the record keeps its RoPE in BF16 next to a BF16 query, so a DSA model with
+another `qk_rope_head_dim` and a `--dtype` other than `bfloat16` are rejected
+as well.
+For DSA models it is also rejected
 with `--dcp-size` above 1 (the DCP read of the packed record is wired for
 `fp8_e4m3` on arch35 only), with `--enable-dsa-cache-layer-split` and, like
 `fp8_e4m3` on arch35, with sparse KV offload, which has no packed-record path.

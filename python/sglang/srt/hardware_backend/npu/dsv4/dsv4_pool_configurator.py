@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
+    resolve_v41_kv_layout,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 
@@ -31,18 +32,11 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
             if self._is_v41:
-                if ratio == 0:
-                    layout = (
-                        NPUDSV4KVLayout.V41_SWA_FP8
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
-                elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-                    layout = (
-                        NPUDSV4KVLayout.V41_CMP_FP4
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
+                layout = resolve_v41_kv_layout(
+                    compress_ratio=ratio,
+                    is_arch35=arch35,
+                    kv_cache_dtype=kvc.kv_cache_dtype,
+                )
             dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
             self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
         swa_kv_bytes = self._npu_kv_row_bytes[0]
@@ -61,8 +55,13 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
 
         padding_bytes = 0
         if self._is_v41 or self.swa_cap_tokens is None:
-            swa_layers = self.num_swa_layers + self._npu_dspark_draft_layers
-            padding_bytes = self.page_size * self.kv_bytes * swa_layers
+            swa_row_bytes = self.kv_bytes * self.num_swa_layers
+            if self._npu_dspark_draft_layers:
+                swa_row_bytes += (
+                    self._npu_dspark_draft_swa_bytes_per_token()
+                    * self._npu_dspark_draft_layers
+                )
+            padding_bytes = self.page_size * swa_row_bytes
 
         if self._is_v41:
             for ratio in (1, 2):
@@ -80,7 +79,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 ) * self.low_ratio_index_bytes
                 padding_bytes += (main_padding + index_padding) * num_layers
             # A3 V4.1 uses the unscaled physical padding budget.
-            if self._npu_low_ratio_bf16:
+            if self._npu_a3_v41:
                 return padding_bytes
 
         return padding_bytes * self._spec_infl

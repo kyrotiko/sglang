@@ -29,7 +29,10 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     LowRatioCompressAscendBackendMixin,
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+    NPUDSV4KVLayout,
+    resolve_v41_kv_layout,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     DSV41NPUSingleKVPool,
@@ -42,6 +45,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 
 
@@ -205,6 +209,39 @@ class TestRowLayout(CustomTestCase):
         with self.assertRaises(AssertionError):
             NPUDSV4KVLayout.V41_CMP_FP4.kv_info(0, 0)
 
+    def test_c8_row_is_the_528b_int8_record(self):
+        # 512 INT8 latent values + four FP32 scales at byte offset 512.
+        self.assertEqual(NPUDSV4KVLayout.V41_C8.kv_info(448, 64), (528, torch.int8))
+        self.assertEqual(NPUDSV4KVLayout.V41_C8.quant_group, 128)
+        self.assertEqual(
+            NPUDSV4KVLayout.V41_C8.indexer_kv_info(128),
+            NPUDSV4KVLayout.V41_BF16.indexer_kv_info(128),
+        )
+        with self.assertRaises(AssertionError):
+            NPUDSV4KVLayout.V41_C8.kv_info(384, 64)
+
+    def test_c8_layout_resolver_and_a5_rejection(self):
+        self.assertIs(
+            resolve_v41_kv_layout(
+                compress_ratio=0, is_arch35=False, kv_cache_dtype=torch.int8
+            ),
+            NPUDSV4KVLayout.V41_C8,
+        )
+        self.assertIs(
+            resolve_v41_kv_layout(
+                compress_ratio=2, is_arch35=False, kv_cache_dtype=torch.int8
+            ),
+            NPUDSV4KVLayout.V41_C8,
+        )
+        with self.assertRaisesRegex(ValueError, "A3"):
+            resolve_v41_kv_layout(
+                compress_ratio=0, is_arch35=True, kv_cache_dtype=torch.int8
+            )
+        with self.assertRaisesRegex(ValueError, "compression ratios"):
+            resolve_v41_kv_layout(
+                compress_ratio=4, is_arch35=False, kv_cache_dtype=torch.bfloat16
+            )
+
 
 class TestPoolFactory(CustomTestCase):
     """Pools arrive at the NPU factory pre-tagged with their row format.
@@ -315,11 +352,21 @@ class TestPoolFactory(CustomTestCase):
         with self.assertRaises(AssertionError):
             self._make(page_size=128, global_page_size=128, kv_layout=KVLayout.V4)
 
+    def test_c8_layout_routes_to_the_v41_pool(self):
+        out, calls = self._make(
+            page_size=128,
+            global_page_size=128,
+            kv_layout=NPUDSV4KVLayout.V41_C8,
+        )
+        self.assertEqual(out, "DSV41NPUSingleKVPool")
+        self.assertIs(calls["DSV41NPUSingleKVPool"]["layout"], NPUDSV4KVLayout.V41_C8)
+
     def _pool(self, compression_ratios, **extra):
         """A bare pool instance: ``_is_v41_model`` is a method, so the fake
         self must be of the real class (a plain namespace cannot carry it)."""
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
         pool.compression_ratios = tuple(compression_ratios)
+        pool.dtype = torch.bfloat16
         for key, value in extra.items():
             setattr(pool, key, value)
         return pool
@@ -380,6 +427,30 @@ class TestPoolFactory(CustomTestCase):
                 DSV4NPUTokenToKVPool._window_kv_layout(fake_v4),
                 NPUDSV4KVLayout.V4_BF16,
             )
+            a3_v41 = self._pool((0, 1, 2))
+            self.assertIs(
+                DSV4NPUTokenToKVPool._window_kv_layout(a3_v41),
+                NPUDSV4KVLayout.V41_BF16,
+            )
+            c8_v41 = self._pool((0, 1, 2), dtype=torch.int8)
+            self.assertIs(
+                DSV4NPUTokenToKVPool._window_kv_layout(c8_v41),
+                NPUDSV4KVLayout.V41_C8,
+            )
+            self.assertIs(
+                DSV4NPUTokenToKVPool.compressed_kv_layout(c8_v41, 1),
+                NPUDSV4KVLayout.V41_C8,
+            )
+            self.assertIs(
+                DSV4NPUTokenToKVPool.compressed_kv_layout(c8_v41, 2),
+                NPUDSV4KVLayout.V41_C8,
+            )
+            # V4 rows never take the V4.1 C8 layout, even with an int8 dtype.
+            v4_int8 = self._pool((0, 4, 128), dtype=torch.int8)
+            self.assertIs(
+                DSV4NPUTokenToKVPool._window_kv_layout(v4_int8),
+                NPUDSV4KVLayout.V4_BF16,
+            )
 
     def test_pinned_generation_overrides_the_ratio_list(self):
         # A draft worker pins the V4 generation while its ratio list is empty:
@@ -399,6 +470,12 @@ class TestPoolFactory(CustomTestCase):
             DSV4NPUTokenToKVPool._window_kv_layout(pinned_v41),
             NPUDSV4KVLayout.V41_SWA_FP8,
         )
+        pinned_v41_c8 = self._pool((0,), _npu_window_generation="v41", dtype=torch.int8)
+        with patch.object(dsv4_memory_pool, "is_npu_arch35", return_value=False):
+            self.assertIs(
+                DSV4NPUTokenToKVPool._window_kv_layout(pinned_v41_c8),
+                NPUDSV4KVLayout.V41_C8,
+            )
 
     def test_compressed_kv_layout_tags_every_ratio(self):
         fake = self._pool((0, 1, 2))
@@ -1351,6 +1428,226 @@ class TestLowRatioAttentionBody(CustomTestCase):
         # buffer.
         with self.assertRaises(RuntimeError):
             self._run(ratio=2, seq_lens=[7], topk_indices=False)
+
+
+class TestLowRatioC8Attention(CustomTestCase):
+    """A3 C8 (``--kv-cache-dtype int8``) reads the 528-byte rows twice through
+    ``kv_quant_sparse_flash_attention`` and merges the window + compressed
+    softmax statistics in FP32, with the per-head sink entering once."""
+
+    def _run(
+        self,
+        *,
+        ratio=2,
+        topk_indices=True,
+        query_tokens=None,
+        out_cache_loc=(200, 201),
+        sinks=(0.0, 1.0),
+    ):
+        calls = []
+        t = 1 if query_tokens == 1 else 2
+        h = len(sinks)
+
+        def reader(**kwargs):
+            index = len(calls)
+            calls.append(kwargs)
+            if index == 0:
+                return (
+                    torch.full((t, h, 512), 2.0, dtype=torch.bfloat16),
+                    torch.full((1, t, h), 1.0, dtype=torch.float32),
+                    torch.full((1, t, h), 2.0, dtype=torch.float32),
+                )
+            return (
+                torch.full((t, h, 512), 6.0, dtype=torch.bfloat16),
+                torch.full((1, t, h), 2.0, dtype=torch.float32),
+                torch.full((1, t, h), 1.0, dtype=torch.float32),
+            )
+
+        backend = _low_ratio_backend(window=4)
+        backend._dsv41_c8 = True
+        backend._dsv4_index_topk = 3
+        fm_fields = dict(
+            actual_seq_lengths_q_pa=(
+                torch.tensor([0, 1], dtype=torch.int32)
+                if query_tokens == 1
+                else torch.tensor([0, 1, 2], dtype=torch.int32)
+            ),
+            actual_seq_lengths_q_pa_cpu=(
+                torch.tensor([0, 1], dtype=torch.int32)
+                if query_tokens == 1
+                else torch.tensor([0, 1, 2], dtype=torch.int32)
+            ),
+            swa_page_table=torch.tensor([[5, 6], [7, 8]], dtype=torch.int32),
+            dsv41_win_sparse_indices=torch.tensor(
+                [[[1, 0, -1, -1]], [[2, 1, 0, -1]]], dtype=torch.int32
+            ),
+            c2_page_table=torch.tensor([[5, 6], [7, 8]], dtype=torch.int32),
+            # C8 does not look up MQSMLA dispatch tables.
+            kernel_metadata={},
+        )
+        if topk_indices:
+            fm_fields["c2_topk_indices"] = torch.tensor(
+                [[0, 1, 2], [3, 4, -1]], dtype=torch.int32
+            )
+        backend.forward_metadata = SimpleNamespace(**fm_fields)
+        swa_buffer = torch.zeros((1, 4, 1, 528), dtype=torch.int8)
+        cmp_buffer = torch.zeros((1, 2, 1, 528), dtype=torch.int8)
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda lid: swa_buffer,
+            get_compress_buffer=lambda lid, compressed: cmp_buffer,
+        )
+        layer = SimpleNamespace(layer_id=3, scaling=0.125)
+        batch = SimpleNamespace(
+            positions=torch.tensor([6, 6], dtype=torch.int64),
+            seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+            out_cache_loc=torch.tensor(out_cache_loc, dtype=torch.int64),
+            batch_size=2,
+            forward_mode=ForwardMode.EXTEND if query_tokens == 1 else None,
+        )
+        q = torch.zeros(2, h, 512, dtype=torch.bfloat16)
+        attn_sink = torch.tensor(sinks, dtype=torch.float32)
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(
+                dsv4_backend, "_dsv41_a3_c8_attention_op", return_value=reader
+            ),
+        ):
+            out = backend._forward_low_ratio_attention(
+                q, layer, batch, attn_sink, ratio
+            )
+        return calls, out, layer, swa_buffer, cmp_buffer
+
+    def test_c8_reads_both_sides_and_combines_with_one_sink(self):
+        calls, out, layer, swa_buffer, cmp_buffer = self._run(ratio=2)
+        self.assertEqual(len(calls), 2)
+        win, cmp = calls
+        for kwargs, expected_kv in ((win, swa_buffer), (cmp, cmp_buffer)):
+            self.assertEqual(kwargs["query"].shape, (2, 2, 512))
+            self.assertEqual(kwargs["query"].dtype, torch.bfloat16)
+            self.assertEqual(kwargs["query_rope"].shape, (2, 2, 0))
+            self.assertEqual(kwargs["query_rope"].dtype, torch.bfloat16)
+            self.assertIs(kwargs["packed_kv"], expected_kv)
+            self.assertEqual(kwargs["actual_seq_lengths_query"].tolist(), [1, 2])
+            self.assertEqual(kwargs["scale_value"], layer.scaling)
+            self.assertIs(kwargs["return_softmax_lse"], True)
+        self.assertEqual(win["actual_seq_lengths_kv"].tolist(), [5, 6])
+        self.assertEqual(win["block_table"].tolist(), [[5, 6], [7, 8]])
+        self.assertEqual(
+            win["sparse_indices"].tolist(),
+            [[[1, 0, -1, -1]], [[2, 1, 0, -1]]],
+        )
+        self.assertEqual(cmp["actual_seq_lengths_kv"].tolist(), [2, 3])
+        self.assertEqual(cmp["block_table"].tolist(), [[5, 6], [7, 8]])
+        self.assertEqual(cmp["sparse_indices"].shape, (2, 1, 3))
+        self.assertEqual(cmp["sparse_indices"].tolist(), [[[0, 1, 2]], [[3, 4, -1]]])
+        # Head 0 sink=0, head 1 sink=1; global max is 2 on both heads.
+        w_o = 2.0 * torch.exp(torch.tensor(1.0 - 2.0))
+        w_c = 1.0
+        expected = []
+        for sink in (0.0, 1.0):
+            w_s = torch.exp(torch.tensor(sink - 2.0))
+            expected.append((2.0 * w_o + 6.0 * w_c) / (w_o + w_c + w_s))
+        expected = torch.tensor(expected, dtype=torch.float32)
+        for row in range(2):
+            for head in range(2):
+                self.assertTrue(
+                    torch.allclose(
+                        out[row, head].float(),
+                        expected[head].expand(512),
+                        atol=0.02,
+                        rtol=0.01,
+                    )
+                )
+
+    def test_window_only_ratio_skips_the_compressed_reader_and_still_applies_sink(self):
+        calls, out, _, _, _ = self._run(ratio=0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["sparse_indices"].shape, (2, 1, 4))
+        expected = []
+        for sink in (0.0, 1.0):
+            m = max(1.0, sink)
+            w_o = 2.0 * torch.exp(torch.tensor(1.0 - m))
+            w_s = torch.exp(torch.tensor(sink - m))
+            expected.append(2.0 * w_o / (w_o + w_s))
+        expected = torch.tensor(expected, dtype=torch.float32)
+        for row in range(2):
+            for head in range(2):
+                self.assertTrue(
+                    torch.allclose(
+                        out[row, head].float(),
+                        expected[head].expand(512),
+                        atol=0.02,
+                        rtol=0.01,
+                    )
+                )
+
+    def test_c8_missing_topk_indices_fails_loudly(self):
+        with self.assertRaisesRegex(RuntimeError, "topk_indices"):
+            self._run(ratio=2, topk_indices=False)
+
+    def test_padded_rows_are_zeroed(self):
+        calls, out, _, _, _ = self._run(
+            ratio=2, query_tokens=1, out_cache_loc=(200, 201)
+        )
+        self.assertEqual(calls[0]["query"].shape[0], 1)
+        self.assertEqual(out.shape, (2, 2, 512))
+        self.assertGreater(float(out[0].abs().sum()), 0.0)
+        self.assertTrue(torch.all(out[1] == 0))
+
+    def test_dead_rows_are_zeroed(self):
+        _, out, _, _, _ = self._run(ratio=2, out_cache_loc=(200, 0))
+        self.assertGreater(float(out[0].abs().sum()), 0.0)
+        self.assertTrue(torch.all(out[1] == 0))
+
+
+class TestLowRatioC8Combine(CustomTestCase):
+    def test_empty_side_is_ignored_and_sink_enters_once(self):
+        combine = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides
+        out = combine(
+            ori_out=torch.full((1, 2, 3), 99.0, dtype=torch.bfloat16),
+            ori_max=torch.full((1, 1, 2), 99.0, dtype=torch.float32),
+            ori_sum=torch.zeros((1, 1, 2), dtype=torch.float32),
+            cmp_out=torch.full((1, 2, 3), 6.0, dtype=torch.bfloat16),
+            cmp_max=torch.full((1, 1, 2), 2.0, dtype=torch.float32),
+            cmp_sum=torch.ones((1, 1, 2), dtype=torch.float32),
+            sinks=torch.zeros(2, dtype=torch.float32),
+        )
+        expected = 6.0 / (1.0 + torch.exp(torch.tensor(-2.0)))
+        self.assertTrue(
+            torch.allclose(out.float(), expected.expand(1, 2, 3), atol=0.02)
+        )
+
+    def test_both_empty_sides_return_zero(self):
+        combine = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides
+        out = combine(
+            ori_out=torch.ones((1, 1, 3), dtype=torch.bfloat16),
+            ori_max=torch.zeros((1, 1, 1), dtype=torch.float32),
+            ori_sum=torch.zeros((1, 1, 1), dtype=torch.float32),
+            cmp_out=torch.ones((1, 1, 3), dtype=torch.bfloat16),
+            cmp_max=torch.zeros((1, 1, 1), dtype=torch.float32),
+            cmp_sum=torch.zeros((1, 1, 1), dtype=torch.float32),
+            sinks=torch.zeros(1, dtype=torch.float32),
+        )
+        self.assertTrue(torch.all(out == 0))
+
+    def test_both_sides_and_a_finite_sink_weight(self):
+        combine = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides
+        out = combine(
+            ori_out=torch.full((1, 1, 1), 2.0, dtype=torch.bfloat16),
+            ori_max=torch.ones((1, 1, 1), dtype=torch.float32),
+            ori_sum=torch.full((1, 1, 1), 2.0, dtype=torch.float32),
+            cmp_out=torch.full((1, 1, 1), 6.0, dtype=torch.bfloat16),
+            cmp_max=torch.full((1, 1, 1), 2.0, dtype=torch.float32),
+            cmp_sum=torch.ones((1, 1, 1), dtype=torch.float32),
+            sinks=torch.zeros(1, dtype=torch.float32),
+        )
+        w_o = 2.0 * torch.exp(torch.tensor(-1.0))
+        w_c = 1.0
+        w_s = torch.exp(torch.tensor(-2.0))
+        expected = (2.0 * w_o + 6.0 * w_c) / (w_o + w_c + w_s)
+        self.assertTrue(
+            torch.allclose(out.float(), expected.expand(1, 1, 1), atol=0.02)
+        )
 
 
 class TestCompressedRowIdentity(CustomTestCase):
@@ -2575,6 +2872,70 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertEqual(metadata.positions_cmp_padding_c1.tolist(), [5, 4])
         self.assertTrue((metadata.dsv41_win_topk_length == 4).all())
         self.assertTrue((metadata.dsv41_cmp_topk_length_c2 == 3).all())
+
+
+class TestC8GraphMetadata(CustomTestCase):
+    def test_a3_c8_skips_smla_tables_and_refreshes_window_buffers(self):
+        backend = _low_ratio_backend(ratios=(1, 2))
+        backend._dsv41_c8 = True
+        _seed_graph_index_page_tables(backend, bs=2, cols=2)
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros((2, 2), dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.arange(3, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([4, 5], dtype=torch.int32),
+            kernel_metadata={},
+        )
+        a3_ops = SimpleNamespace(
+            metadata=MagicMock(
+                side_effect=AssertionError("C8 must not probe SMLA metadata")
+            )
+        )
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
+        ):
+            backend._init_dsv41_graph_metadata(
+                metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
+            )
+        self.assertEqual(metadata.kernel_metadata, {})
+        self.assertEqual(metadata.dsv41_win_sparse_indices.shape, (2, 1, 128))
+        self.assertEqual(metadata.dsv41_win_topk_length.shape, (2, 1))
+        a3_ops.metadata.assert_not_called()
+
+        backend.forward_metadata = metadata
+        batch = _batch(
+            positions=[3, 4],
+            out_cache_loc=[205, 208],
+            seq_lens=[4, 5],
+            batch_size=2,
+        )
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
+        ):
+            out = backend._dsv41_attention_kernel_metadata(batch)
+        self.assertEqual(out, {})
+        self.assertEqual(metadata.dsv41_win_topk_length.tolist(), [[4], [5]])
+        self.assertEqual(
+            metadata.dsv41_win_sparse_indices[0, 0].tolist(),
+            [0, 1, 2, 3] + [-1] * 124,
+        )
+        self.assertEqual(
+            metadata.dsv41_win_sparse_indices[1, 0, :6].tolist(),
+            [0, 1, 2, 3, 4, -1],
+        )
+        a3_ops.metadata.assert_not_called()
+
+        # The replay refresh uses the same entry point and keeps the graph
+        # buffers' addresses.
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
+        ):
+            ctx = SimpleNamespace(fm=metadata, forward_batch=batch)
+            backend._refresh_graph_kernel_metadata(ctx)
+        self.assertEqual(metadata.dsv41_win_topk_length.tolist(), [[4], [5]])
+        a3_ops.metadata.assert_not_called()
 
 
 class TestDs41OperatorResolver(CustomTestCase):

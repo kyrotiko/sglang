@@ -1133,22 +1133,38 @@ def _deepseek_spec_moe_resolution(view: Any) -> dict:
 @register_post_process
 def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
     """Slot pass in the DeepSeek V4 hook: default the kv-cache dtype to FP8
-    (bfloat16 on NPU, where the pool geometry differs) and validate the
-    result. The NPU split-backend writes stay in the hook."""
+    (bfloat16 on NPU, where the pool geometry differs; DeepSeek-V4.1 on NPU
+    also accepts explicit int8 C8 rows) and validate the result. The NPU
+    split-backend writes stay in the hook."""
     hf_config = model_config_of(view).hf_config
     model_arch = hf_config.architectures[0]
     if model_arch != "DeepseekV4ForCausalLM":
         return {}
 
+    is_v41 = getattr(hf_config, "model_type", None) == "deepseek_v41"
     kv_cache_dtype = view.kv_cache_dtype
     if kv_cache_dtype == "auto":
         kv_cache_dtype = "fp8_e4m3"
         logger.warning(f"Setting KV cache dtype to {kv_cache_dtype} for {model_arch}.")
-    if view.device == "npu":
+    if kv_cache_dtype == "int8":
+        if view.device != "npu":
+            raise ValueError(
+                "--kv-cache-dtype int8 is supported on Ascend NPUs only; "
+                f"{model_arch} on {view.device} has no INT8 KV reader. Use "
+                "--kv-cache-dtype bfloat16 or fp8_e4m3."
+            )
+        if not is_v41:
+            raise ValueError(
+                "--kv-cache-dtype int8 on Ascend NPU is supported for "
+                f"DeepSeek-V4.1 only; {model_arch} keeps the BF16 V4 KV layout. "
+                "Use --kv-cache-dtype bfloat16 or auto."
+            )
+    elif view.device == "npu":
         kv_cache_dtype = "bfloat16"
     assert kv_cache_dtype in [
         "fp8_e4m3",
         "bfloat16",
+        "int8",
     ], f"{kv_cache_dtype} is not supported for {model_arch}"
     if kv_cache_dtype != view.kv_cache_dtype:
         return {"kv_cache_dtype": kv_cache_dtype}

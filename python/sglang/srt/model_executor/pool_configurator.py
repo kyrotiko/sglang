@@ -1489,7 +1489,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
-    _npu_low_ratio_bf16 = False
+    _npu_a3_v41 = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
@@ -1507,7 +1507,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if _is_npu:
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-            self._npu_low_ratio_bf16 = not is_npu_arch35() and any(
+            self._npu_a3_v41 = not is_npu_arch35() and any(
                 ratio in (1, 2) for ratio in cfg.compress_ratios
             )
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
@@ -1597,11 +1597,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.num_layers_total = len(self.stage_compress_ratios)
-        # Low-ratio pools use BF16 rows on A3 and packed FP4 rows elsewhere.
+        # The low-ratio indexer rows follow the hardware: A3 keeps BF16 index K
+        # (even under C8 main KV), arch35 packs FP4 index K.
         self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
-            use_fp4_indexer=not self._npu_low_ratio_bf16,
-            use_bf16_indexer=self._npu_low_ratio_bf16,
+            use_fp4_indexer=not self._npu_a3_v41,
+            use_bf16_indexer=self._npu_a3_v41,
         )
 
         if row_bytes is not None:
@@ -1717,7 +1718,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             else self._resolve_swa_cap_tokens()
         )
         if (
-            self._npu_low_ratio_bf16
+            self._npu_a3_v41
             and kvc.spec_algorithm.is_dspark()
             and not self.encoder_replay
         ):
@@ -1869,19 +1870,47 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self.encoder_replay:
             # Target SWA lives in the request window; only the draft owns paged SWA
             # bytes, and its layers carry no compressed state.
-            return self.kv_bytes * self.paged_draft_layers
+            draft_row_bytes = (
+                self._npu_dspark_draft_swa_bytes_per_token()
+                if self._npu_a3_v41
+                else self.kv_bytes
+            )
+            return draft_row_bytes * self.paged_draft_layers
         c4_state_dtype_size, _ = _get_dsv4_compress_state_dtype_sizes()
         c4_state_bytes = 2 * 2 * self.attn_head_dim * c4_state_dtype_size
         c4_indexer_state_bytes = 2 * 2 * self.indexer_head_dim * c4_state_dtype_size
 
         c4_state_ratio = self.ring_sizes.get(4, 0) / self.page_size
-        return self._get_paged_kv_bytes_per_token() * (
-            self.num_swa_layers + self._npu_dspark_draft_layers
-        ) + (
-            c4_state_ratio
-            * (c4_state_bytes + c4_indexer_state_bytes)
-            * self.num_layers(4)
+        target_swa_bytes = self._get_paged_kv_bytes_per_token() * self.num_swa_layers
+        draft_swa_bytes = (
+            self._npu_dspark_draft_swa_bytes_per_token() * self._npu_dspark_draft_layers
+            if self._npu_dspark_draft_layers
+            else 0
         )
+        return (
+            target_swa_bytes
+            + draft_swa_bytes
+            + (
+                c4_state_ratio
+                * (c4_state_bytes + c4_indexer_state_bytes)
+                * self.num_layers(4)
+            )
+        )
+
+    def _npu_dspark_draft_swa_bytes_per_token(self) -> float:
+        """Row bytes of the A3 DSpark draft SWA pool.
+
+        Draft workers pin the V4 generation, whose A3 rows are BF16 (1024 B)
+        even when the V4.1 target stores C8 rows (528 B).
+        """
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+            NPUDSV4KVLayout,
+        )
+
+        dim, dtype = NPUDSV4KVLayout.V4_BF16.kv_info(
+            self.qk_nope_head_dim, self.qk_rope_head_dim
+        )
+        return dim * dtype.itemsize
 
     def _compressed_bytes_per_full_token(self, ratio: int) -> float:
         """Compressed KV (+ indexer) bytes one full token adds per layer of `ratio`;
@@ -2033,7 +2062,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         num_req_slots = self._get_num_req_slots(max_running_requests)
         ring_size = self.ring_sizes[2]
         row_alignment = 2
-        if self._npu_low_ratio_bf16:
+        if self._npu_a3_v41:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
                 get_a3_c2_state_bank_count,
             )

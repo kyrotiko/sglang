@@ -3018,6 +3018,57 @@ class TestBackendInit(CustomTestCase):
         self.assertEqual(backend._dsv4_graph_tokens_per_req, 1)
         self.assertFalse(backend.use_captured_forward_metadata_for_breakable_cuda_graph)
 
+    def test_v41_c8_pool_layout_selects_the_c8_reader_on_a3(self):
+        def build(swa_layout):
+            cfg = SimpleNamespace(
+                num_attention_heads=8,
+                head_dim=512,
+                sliding_window_size=128,
+                hf_config=SimpleNamespace(
+                    index_topk=4,
+                    index_n_heads=2,
+                    index_head_dim=128,
+                    compress_ratios=[0, 1, 2],
+                ),
+            )
+            runner: Any = SimpleNamespace(
+                model_config=cfg,
+                spec_algorithm=None,
+                is_draft_worker=False,
+                decode_num_tokens_per_req=lambda: 1,
+            )
+
+            def _base_init(self, model_runner, speculative_step_id=0):
+                self.token_to_kv_pool = SimpleNamespace(
+                    compress_state_pools=[],
+                    swa_kv_pool=SimpleNamespace(layout=swa_layout),
+                )
+
+            with (
+                patch.object(dsv4.AscendAttnBackend, "__init__", _base_init),
+                patch.object(
+                    dsv4,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        attn_tp_size=1, attn_cp_size=1, attn_dcp_size=1
+                    ),
+                ),
+                patch.object(dsv4, "check_cuda_graph_backend", return_value=False),
+                patch.object(dsv4, "is_npu_arch35", return_value=False),
+                patch.object(dsv4, "_dsv41_a3_ops", return_value=SimpleNamespace()),
+                patch.object(
+                    dsv4, "_dsv41_a3_compressor_kernel", return_value=MagicMock()
+                ),
+                patch.object(
+                    dsv4, "_dsv41_a3_c8_attention_op", return_value=MagicMock()
+                ),
+            ):
+                return dsv4.DeepseekV4AscendAttnBackend(runner)
+
+        self.assertTrue(build(NPUDSV4KVLayout.V41_C8)._dsv41_c8)
+        self.assertFalse(build(NPUDSV4KVLayout.V41_BF16)._dsv41_c8)
+        self.assertFalse(build(NPUDSV4KVLayout.V41_SWA_FP8)._dsv41_c8)
+
 
 class TestMultiStepDraftBackendInit(CustomTestCase):
     def test_builds_one_backend_per_step(self):
