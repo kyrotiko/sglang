@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -1379,6 +1381,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         *,
         npu=False,
         draft_stages=0,
+        kv_cache_dtype=torch.bfloat16,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -1407,6 +1410,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         )
         mr.server_args = get_server_args()
         mr.kv_cache_dtype_str = "fp8_e4m3"
+        mr.kv_cache_dtype = kv_cache_dtype
         mr.model_config.qk_nope_head_dim = 448
         mr.model_config.qk_rope_head_dim = 64
         mr.model_config.index_head_dim = 128
@@ -1594,6 +1598,94 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             planner.ring_sizes[2] = 8
             # Six banks, one guard ring, and one guard row round to eight rings.
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
+
+    def test_a3_v41_c8_uses_528b_rows_and_bf16_indexer(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            self._planner(
+                "v41",
+                None,
+                128,
+                128,
+                [1, 2, 2],
+                [0, 1],
+                npu=True,
+                kv_cache_dtype=torch.int8,
+            ) as planner,
+        ):
+            # SWA and both compressed sides share the 528-byte C8 row; the A3
+            # indexer K cache stays unquantized BF16 (128 * 2 bytes).
+            self.assertEqual(planner._npu_kv_row_bytes, {0: 528, 1: 528, 2: 528})
+            self.assertEqual(planner.kv_bytes, 528)
+            self.assertEqual(planner.low_ratio_index_bytes, 256)
+            self.assertEqual(planner.bytes_per_swa_token, 528 * 3)
+            self.assertEqual(
+                planner._get_bytes_per_full_token(), (528 + 256) + (528 + 256) / 2
+            )
+            planner.swa_cap_tokens = 384
+            self.assertEqual(planner._get_swa_fixed_bytes(), 384 * 528 * 3)
+            planner.swa_cap_tokens = None
+            planner._spec_infl = 1.0
+            # Reserved SWA + C1/C2 pages at 256 full tokens: page_size 128,
+            # index page 128. The index reservation adds one page plus the
+            # rounding guard: C1 needs 512 rows (256 + page + 1 rounded up),
+            # C2 needs 256 rows (192 + page + 1 rounded up).
+            expected_swa = 128 * 528 * 3
+            expected_c1 = 128 * 528 + (512 - 256) * 256
+            expected_c2 = 64 * 528 + (256 - 128) * 256
+            self.assertEqual(
+                planner._get_low_ratio_kv_padding_bytes(256),
+                expected_swa + expected_c1 + expected_c2,
+            )
+
+    def test_a3_v41_c8_prices_the_dspark_draft_swa_as_v4_bf16(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            self._planner(
+                "v41",
+                None,
+                128,
+                128,
+                [1, 2, 2],
+                [0, 1],
+                npu=True,
+                kv_cache_dtype=torch.int8,
+                draft_stages=2,
+            ) as planner,
+        ):
+            planner.swa_cap_tokens = None
+            # Target SWA rows are C8 (528 B); the pinned V4 draft rows are BF16.
+            self.assertEqual(planner._get_bytes_per_swa_token(), 528 * 3 + 1024 * 2)
+            padding = planner._get_low_ratio_kv_padding_bytes(256)
+            self.assertEqual(
+                padding - (128 * 528 * 3),
+                # Draft layer page padding plus the C1/C2 reserved pages.
+                128 * 1024 * 2
+                + 128 * 528
+                + (512 - 256) * 256
+                + 64 * 528
+                + (256 - 128) * 256,
+            )
+
+    def test_a5_v41_c8_is_rejected(self):
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        with (
+            patch(f"{npu_utils}.is_npu_arch35", return_value=True),
+            self.assertRaisesRegex(ValueError, "A3"),
+        ):
+            with self._planner(
+                "v41",
+                None,
+                128,
+                128,
+                [1, 2],
+                [0, 1],
+                npu=True,
+                kv_cache_dtype=torch.int8,
+            ):
+                pass
 
 
 if __name__ == "__main__":

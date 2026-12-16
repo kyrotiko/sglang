@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     pa_nd_num_pages,
+    resolve_v41_kv_layout,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 from sglang.srt.runtime_context import get_exec
@@ -25,37 +26,36 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             kvc.layer_info.start_layer : kvc.layer_info.end_layer
         ]
         arch35 = is_npu_arch35()
-        self._compressed_layout = None
-        if any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios):
-            self._compressed_layout = (
-                NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
-            )
-        self._draft_swa_layers = 0
+        v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
+        is_v41 = any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios)
+        self._a3_v41 = is_v41 and not arch35
+        self._draft_swa_bytes = 0
         if (
-            self._compressed_layout is NPUDSV4KVLayout.V41_BF16
+            self._a3_v41
             and kvc.spec_algorithm.is_dspark()
             and not get_exec().features.enable_encoder_swa_bounded_replay
         ):
-            # A3 draft stages own only a BF16 SWA pool, not compressed KV/indexers.
+            # Draft stages only own V4 BF16 window rows, even for an INT8 target.
             aux = kvc.spec_aux_config
-            self._draft_swa_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
-            )
-            assert self._draft_swa_layers > 0, "DSpark draft layer count is required"
+            stages = int(aux.dspark_num_stages or aux.dflash_draft_num_layers or 0)
+            assert stages > 0, "DSpark draft layer count is required"
+            dim, dtype = v4_layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
+            self._draft_swa_bytes = dim * dtype.itemsize * stages
             self._draft_kv_priced_exactly = True
-        v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
+        self._v41_indexer_layout = None
+        if is_v41:
+            self._v41_indexer_layout = (
+                NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
+            )
         self._npu_kv_row_bytes: dict[int, int] = {}
         for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
-            if self._compressed_layout is not None:
-                if ratio == 0:
-                    layout = (
-                        NPUDSV4KVLayout.V41_SWA_FP8
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
-                elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-                    layout = self._compressed_layout
+            if is_v41:
+                layout = resolve_v41_kv_layout(
+                    compress_ratio=ratio,
+                    is_arch35=arch35,
+                    kv_cache_dtype=kvc.kv_cache_dtype,
+                )
             dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
             self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
         swa_kv_bytes = self._npu_kv_row_bytes[0]
@@ -67,15 +67,14 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]
 
-    @property
-    def num_swa_layers(self) -> int:
-        return super().num_swa_layers + self._draft_swa_layers
+    def _get_bytes_per_swa_token(self) -> float:
+        return super()._get_bytes_per_swa_token() + self._draft_swa_bytes
 
     @property
     def low_ratio_index_bytes(self) -> int:
-        if self._compressed_layout is None:
+        if self._v41_indexer_layout is None:
             return super().low_ratio_index_bytes
-        k, scale, k_dtype, scale_dtype = self._compressed_layout.indexer_kv_info(
+        k, scale, k_dtype, scale_dtype = self._v41_indexer_layout.indexer_kv_info(
             self.indexer_head_dim
         )
         return k * k_dtype.itemsize + scale * scale_dtype.itemsize
@@ -83,7 +82,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     def _c2_state_bank_layout(
         self, num_req_slots: int, ring_size: int
     ) -> tuple[int, int]:
-        if self._compressed_layout is NPUDSV4KVLayout.V41_BF16:
+        if self._a3_v41:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
                 get_a3_c2_state_bank_count,
             )
@@ -98,10 +97,12 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         )
 
         padding_bytes = 0
-        if self._compressed_layout is not None or self.swa_cap_tokens is None:
-            padding_bytes = self.page_size * self.kv_bytes * self.num_swa_layers
+        if self._v41_indexer_layout is not None or self.swa_cap_tokens is None:
+            padding_bytes = self.page_size * (
+                self.kv_bytes * self.num_swa_layers + self._draft_swa_bytes
+            )
 
-        if self._compressed_layout is not None:
+        if self._v41_indexer_layout is not None:
             for ratio in (1, 2):
                 num_layers = self.num_layers(ratio)
                 if not num_layers:
@@ -117,7 +118,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 ) * self.low_ratio_index_bytes
                 padding_bytes += (main_padding + index_padding) * num_layers
             # A3 V4.1 uses the unscaled physical padding budget.
-            if self._compressed_layout is NPUDSV4KVLayout.V41_BF16:
+            if self._a3_v41:
                 return padding_bytes
 
         return padding_bytes * self._spec_infl

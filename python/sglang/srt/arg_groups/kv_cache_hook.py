@@ -192,9 +192,10 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
 
 def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
     """``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
-    (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8.
-    Readers without a packed path are rejected when the pool is built, for
-    either dtype; this rejects what is specific to INT8."""
+    (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8, or
+    DeepSeek-V4.1's 512-dim latent as the 528-byte C8 record on A3. Readers
+    without a packed path are rejected when the pool is built, for either
+    dtype; this rejects what is specific to INT8."""
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype != "int8":
         return
@@ -209,6 +210,31 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
 
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
+    if getattr(hf_config, "model_type", None) == "deepseek_v41":
+        latent_dim = model_config.qk_nope_head_dim + model_config.qk_rope_head_dim
+        if latent_dim != 512:
+            raise ValueError(
+                "--kv-cache-dtype int8 stores DeepSeek-V4.1's 512-dim latent "
+                "as the 528-byte C8 record; this model has "
+                f"qk_nope_head_dim={model_config.qk_nope_head_dim} + "
+                f"qk_rope_head_dim={model_config.qk_rope_head_dim} = "
+                f"{latent_dim}. Use --kv-cache-dtype bf16 or auto."
+            )
+        if model_config.dtype != torch.bfloat16:
+            raise ValueError(
+                "--kv-cache-dtype int8 needs a bfloat16 model dtype: the C8 "
+                "record is quantized from and read with a BF16 latent/query; "
+                f"got {model_config.dtype}. Use --dtype bfloat16, or "
+                "--kv-cache-dtype bf16 or auto."
+            )
+        if cfg.enable_dsa_cache_layer_split:
+            raise ValueError(
+                "--kv-cache-dtype int8 with DeepSeek-V4.1 does not support "
+                "--enable-dsa-cache-layer-split: the layer-split scratch "
+                "buffers are BF16 rows. Disable the layer split or use "
+                "--kv-cache-dtype bf16."
+            )
+        return
     if not is_deepseek_dsa(hf_config):
         raise ValueError(
             "--kv-cache-dtype int8 stores the packed DSA MLA record, which only "
