@@ -27,8 +27,8 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         ]
         arch35 = is_npu_arch35()
         v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
-        is_v41 = any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios)
-        self._a3_v41 = is_v41 and not arch35
+        self._is_v41 = any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios)
+        self._a3_v41 = self._is_v41 and not arch35
         self._draft_swa_bytes = 0
         if (
             self._a3_v41
@@ -42,15 +42,11 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             dim, dtype = v4_layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
             self._draft_swa_bytes = dim * dtype.itemsize * stages
             self._draft_kv_priced_exactly = True
-        self._v41_indexer_layout = None
-        if is_v41:
-            self._v41_indexer_layout = (
-                NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
-            )
+
         self._npu_kv_row_bytes: dict[int, int] = {}
         for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
-            if is_v41:
+            if self._is_v41:
                 layout = resolve_v41_kv_layout(
                     compress_ratio=ratio,
                     is_arch35=arch35,
@@ -72,11 +68,13 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
 
     @property
     def low_ratio_index_bytes(self) -> int:
-        if self._v41_indexer_layout is None:
+        if not self._is_v41:
             return super().low_ratio_index_bytes
-        k, scale, k_dtype, scale_dtype = self._v41_indexer_layout.indexer_kv_info(
-            self.indexer_head_dim
+        # The A3 indexer keeps BF16 keys even with C8 main KV.
+        layout = (
+            NPUDSV4KVLayout.V41_BF16 if self._a3_v41 else NPUDSV4KVLayout.V41_CMP_FP4
         )
+        k, scale, k_dtype, scale_dtype = layout.indexer_kv_info(self.indexer_head_dim)
         return k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
     def _c2_state_bank_layout(
@@ -97,12 +95,12 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         )
 
         padding_bytes = 0
-        if self._v41_indexer_layout is not None or self.swa_cap_tokens is None:
+        if self._is_v41 or self.swa_cap_tokens is None:
             padding_bytes = self.page_size * (
                 self.kv_bytes * self.num_swa_layers + self._draft_swa_bytes
             )
 
-        if self._v41_indexer_layout is not None:
+        if self._is_v41:
             for ratio in (1, 2):
                 num_layers = self.num_layers(ratio)
                 if not num_layers:

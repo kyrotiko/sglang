@@ -88,6 +88,10 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
             self.qk_nope_head_dim, self.qk_rope_head_dim
         )[0]
 
+    def get_bytes_per_token(self) -> int:
+        dim, dtype = self.layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+        return dim * dtype.itemsize
+
     def create_buffer(self, *, num_pages: int):
         kv_dim, kv_dtype = self.layout.kv_info(
             self.qk_nope_head_dim, self.qk_rope_head_dim
@@ -121,25 +125,6 @@ def _write_dsv41_rows(buf, loc, cache):
     rows.index_copy_(0, slots.clamp_min(0), values)
 
 
-def _write_dsv41_rows_for_layout(
-    pool,
-    *,
-    buf: torch.Tensor,
-    loc: torch.Tensor,
-    cache: torch.Tensor,
-    layout: NPUDSV4KVLayout,
-) -> None:
-    if layout is NPUDSV4KVLayout.V41_C8:
-        pool._write_dsv41_c8_rows(buf=buf, loc=loc, cache=cache)
-    elif layout is NPUDSV4KVLayout.V41_BF16:
-        _write_dsv41_rows(buf, loc, cache)
-    else:
-        # V4.1 A5 rows are FP8 E4M3 group 32 (544 B) on the window side and
-        # FP4 E2M1 group 16 (320 B) on the compressed side; the epilog
-        # quantizes all head_dim values because RoPE is already applied.
-        pool._write_dsv41_packed_kv(buf=buf, loc=loc, cache=cache, layout=layout)
-
-
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     """NPU DeepSeek-V4.1 KV pool.
 
@@ -162,37 +147,14 @@ class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
         kernel_page_size: int,
         **kwargs,
     ):
-        assert layout in (
-            NPUDSV4KVLayout.V41_BF16,
-            NPUDSV4KVLayout.V41_C8,
-            NPUDSV4KVLayout.V41_SWA_FP8,
-            NPUDSV4KVLayout.V41_CMP_FP4,
-        ), layout
+        assert layout.is_v41, layout
         super().__init__(
             *args, layout=layout, kernel_page_size=kernel_page_size, **kwargs
         )
 
     @property
     def dsv41_row_bytes(self) -> int:
-        _, dtype = self.layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
-        return self.kv_cache_total_dim * dtype.itemsize
-
-    def create_buffer(self, *, num_pages: int):
-        kv_dim, kv_dtype = self.layout.kv_info(
-            self.qk_nope_head_dim, self.qk_rope_head_dim
-        )
-        self.kv_cache_total_dim = kv_dim
-        # The HiCache assembler uses bytes_per_page_padded as host item_bytes.
-        self.bytes_per_page_padded = self.kernel_page_size * kv_dim * kv_dtype.itemsize
-        npu_num_pages = pa_nd_num_pages(self.size, self.kernel_page_size)
-        return torch.zeros(
-            npu_num_pages,
-            self.kernel_page_size,
-            1,
-            kv_dim,
-            dtype=kv_dtype,
-            device=self.device,
-        )
+        return self.get_bytes_per_token()
 
 
 class NPUCompressStatePool(CompressStatePool):
@@ -498,9 +460,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             and ratios.issubset(NPUDSV4KVLayout.COMPRESSED_RATIOS)
         )
 
-    def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios follow the main KV row resolver; V4 keeps its rows."""
-        if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
+    def _main_kv_layout(self, compress_ratio: int) -> NPUDSV4KVLayout:
+        # The draft uses the V4 reader even when the target uses V4.1 rows.
+        if self._is_v41_model():
             return resolve_v41_kv_layout(
                 compress_ratio=compress_ratio,
                 is_arch35=is_npu_arch35(),
@@ -508,20 +470,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
 
-    def _window_kv_layout(self):
-        """Row format of the non-compressed (full/swa/window) pools.
+    def compressed_kv_layout(self, compress_ratio: int):
+        return self._main_kv_layout(compress_ratio)
 
-        A draft worker stays on the V4 row format: its forward runs the V4
-        sparse-attention op even when the target is V4.1. ``_build_dsv4_kv_pool``
-        pins that through ``npu_window_generation``.
-        """
-        if self._is_v41_model():
-            return resolve_v41_kv_layout(
-                compress_ratio=0,
-                is_arch35=is_npu_arch35(),
-                kv_cache_dtype=self.dtype,
-            )
-        return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+    def _window_kv_layout(self):
+        return self._main_kv_layout(0)
 
     def _make_kv_pool(
         self,
@@ -557,12 +510,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         assert isinstance(kv_layout, NPUDSV4KVLayout), (
             f"NPU pools require an NPUDSV4KVLayout, got {kv_layout!r}"
         )
-        if kv_layout in (
-            NPUDSV4KVLayout.V41_BF16,
-            NPUDSV4KVLayout.V41_C8,
-            NPUDSV4KVLayout.V41_SWA_FP8,
-            NPUDSV4KVLayout.V41_CMP_FP4,
-        ):
+        if kv_layout.is_v41:
             # A V4.1 window page is the global page; a compressed page
             # holds global // ratio rows. Both keep their own page as
             # the kernel view.
@@ -959,9 +907,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         pool = self.swa_kv_pool
         buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
         if isinstance(pool, DSV41NPUSingleKVPool):
-            _write_dsv41_rows_for_layout(
-                self, buf=buf, loc=loc, cache=cache, layout=pool.layout
-            )
+            self._write_dsv41_kv(buf=buf, loc=loc, cache=cache, layout=pool.layout)
             return
         if pool.layout is NPUDSV4KVLayout.V4_FP8:
             self._write_arch35_packed_kv(buf=buf, loc=loc, cache=cache)
@@ -1001,7 +947,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             slot_mapping,
         )
 
-    def _write_dsv41_packed_kv(
+    def _write_dsv41_kv(
         self,
         *,
         buf: torch.Tensor,
@@ -1009,15 +955,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         cache: torch.Tensor,
         layout: NPUDSV4KVLayout,
     ) -> None:
-        """Quantize ``cache`` (bf16, last dim ``qk_nope + qk_rope``) into a V4.1
-        pool row at flat token positions ``loc``.
+        """Store post-RoPE rows in the window or compressed pool's native layout."""
+        if layout is NPUDSV4KVLayout.V41_BF16:
+            _write_dsv41_rows(buf, loc, cache)
+            return
 
-        ``kv_compress_epilog_v2`` quantizes every head_dim value (no bf16 RoPE
-        tail, unlike the V4 ``_write_arch35_packed_kv``), so RoPE must already be
-        applied by the caller. ``layout`` selects the side: window/``ori_kv`` is
-        ``mxfp8_bf16`` group 32 (544 B), compressed/``cmp_kv`` is ``mxfp4_bf16``
-        group 16 (320 B).
-        """
         cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if cache.shape[-1] != cache_dim:
             raise RuntimeError(
@@ -1033,12 +975,19 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
-        quant_mode, quant_group_size = layout.quant
-        if quant_mode is None:
-            raise ValueError(
-                f"DeepSeek-V4.1 layout {layout.value} is not written by "
-                "kv_compress_epilog_v2"
+
+        if layout is NPUDSV4KVLayout.V41_C8:
+            # Store the four FP32 scales as bytes after the quantized latent.
+            rows = cache_2d.shape[0]
+            quantized, scale = npu_quant_ops.dynamic_quant(
+                cache_2d.view(-1, layout.quant_group), dst_type=torch.int8
             )
+            data = quantized.reshape(rows, cache_dim)
+            scales = scale.float().reshape(rows, -1).contiguous().view(torch.int8)
+            _write_dsv41_rows(buf, slot_mapping, torch.cat((data, scales), dim=-1))
+            return
+
+        quant_mode, quant_group_size = layout.quant
         kv_compress_epilog_v2(
             buf.view(-1, buf.shape[-1]),
             cache_2d,
@@ -1048,61 +997,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             round_scale=True,
             x_scale=1.0,
         )
-
-    def _write_dsv41_c8_rows(
-        self,
-        *,
-        buf: torch.Tensor,
-        loc: torch.Tensor,
-        cache: torch.Tensor,
-    ) -> None:
-        """Quantize a post-RoPE bf16 latent into the V4.1 C8 INT8 record.
-
-        Each row is 512 INT8 latent values followed by four FP32 group scales
-        (128 values per scale) at byte offset 512, matching the 528-byte
-        RoPE0 record read by ``kv_quant_sparse_flash_attention``.
-        """
-        layout = NPUDSV4KVLayout.V41_C8
-        expected_dim, expected_dtype = layout.kv_info(
-            self.qk_nope_head_dim, self.qk_rope_head_dim
-        )
-        if buf.shape[-1] != expected_dim or buf.dtype != expected_dtype:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 C8 KV cache row expects {expected_dim} "
-                f"{expected_dtype} elements, got shape={tuple(buf.shape)} "
-                f"dtype={buf.dtype}."
-            )
-        cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        if cache.shape[-1] != cache_dim:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 C8 KV cache expects input last dim {cache_dim}, "
-                f"got shape={tuple(cache.shape)}."
-            )
-        cache_2d = cache.reshape(-1, cache_dim).to(torch.bfloat16).contiguous()
-        slot_mapping = loc.reshape(-1)
-        if cache_2d.shape[0] != slot_mapping.shape[0]:
-            raise RuntimeError(
-                "DeepSeek-V4.1 C8 KV cache write expects one slot per token, got "
-                f"{cache_2d.shape[0]} rows and {slot_mapping.shape[0]} slots."
-            )
-        if cache_2d.shape[0] == 0:
-            return
-        rows = cache_2d.shape[0]
-        group = layout.quant_group
-        quantized, scale = npu_quant_ops.dynamic_quant(
-            cache_2d.view(-1, group), dst_type=torch.int8
-        )
-        packed_bytes = torch.cat(
-            (
-                quantized.reshape(rows, cache_dim).contiguous().view(torch.uint8),
-                scale.to(torch.float32)
-                .reshape(rows, cache_dim // group)
-                .contiguous()
-                .view(torch.uint8),
-            ),
-            dim=-1,
-        )
-        _write_dsv41_rows(buf, loc, packed_bytes.view(buf.dtype))
 
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
@@ -1183,12 +1077,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         assert compress_pool is not None, "Missing compressed KV pool"
         if isinstance(compress_pool, DSV41NPUSingleKVPool):
             assert kv_scale is None, (
-                f"the DeepSeek-V4.1 ({compress_pool.layout.value}) compressed "
-                "KV is written from a bf16 latent, not from a separate scale "
-                "tensor"
+                "V4.1 compressed KV is written from a BF16 latent, not from a separate scale"
             )
-            _write_dsv41_rows_for_layout(
-                self,
+            self._write_dsv41_kv(
                 buf=compress_pool.kv_buffer[compress_layer_id],
                 loc=loc,
                 cache=kv,

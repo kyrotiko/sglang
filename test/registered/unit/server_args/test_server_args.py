@@ -4078,8 +4078,7 @@ class TestWaterfillArgs(CustomTestCase):
 
 
 class TestInt8KvCacheCompatibility(CustomTestCase):
-    """--kv-cache-dtype int8 is the packed DSA MLA record on Ascend; anything
-    else would take it as a plain one-byte cache."""
+    """Only NPU readers with a packed INT8 layout accept this dtype."""
 
     _MLA_PREPROCESS = "sglang.srt.hardware_backend.npu.attention.mla_preprocess"
 
@@ -4096,8 +4095,6 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
         arch="GlmMoeDsaForCausalLM",
         qk_rope_head_dim=64,
         dtype=torch.bfloat16,
-        *,
-        qk_nope_head_dim=512,
         model_type=None,
         **kwargs,
     ):
@@ -4106,37 +4103,23 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
             architectures=[arch], index_topk=2048, model_type=model_type
         )
         model_config = SimpleNamespace(
-            hf_config=hf_config,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=qk_rope_head_dim,
-            dtype=dtype,
+            hf_config=hf_config, qk_rope_head_dim=qk_rope_head_dim, dtype=dtype
         )
         with patch.object(kv_cache_hook, "model_config_of", return_value=model_config):
             handle_int8_kv_cache_compatibility(server_args)
 
-    def test_v41_c8_needs_the_512_dim_latent_and_bf16_dtype(self):
-        v41 = dict(
-            arch="DeepseekV4ForCausalLM",
-            model_type="deepseek_v41",
-            qk_nope_head_dim=448,
-            qk_rope_head_dim=64,
-        )
-        with override_platform(is_npu=True):
-            self._check(**v41)
-            with self.assertRaisesRegex(ValueError, "512-dim latent"):
-                self._check(**{**v41, "qk_nope_head_dim": 384})
-            with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
-                self._check(**{**v41, "dtype": torch.float16})
-            with self.assertRaisesRegex(ValueError, "enable-dsa-cache-layer-split"):
-                self._check(**v41, enable_dsa_cache_layer_split=True)
-            # Only the V4.1 generation takes the C8 record.
-            with self.assertRaisesRegex(ValueError, "not a DSA model"):
-                self._check(
-                    **{
-                        **v41,
-                        "model_type": "deepseek_v4",
-                    }
-                )
+    def test_v4_kv_dtype_defaults_preserve_int8_for_the_hook(self):
+        arch = "DeepseekV4ForCausalLM"
+        cfg = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
+        with patch("sglang.srt.arg_groups.overrides.model_config_of", return_value=cfg):
+            for dtype, expected in (
+                ("auto", "bfloat16"),
+                ("int8", "int8"),
+                ("bfloat16", "bfloat16"),
+            ):
+                view = SimpleNamespace(device="npu", kv_cache_dtype=dtype)
+                changes = _deepseek_v4_kv_cache_dtype(view)
+                self.assertEqual(changes.get("kv_cache_dtype", dtype), expected)
 
     def test_the_launcher_pipeline_runs_the_check(self):
         model_dir = tempfile.mkdtemp(prefix="int8_kv_cache_")
@@ -4169,13 +4152,16 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "int8"):
             validate_hisparse_kv_cache_dtype(server_args)
 
-    def test_only_dsa_models_on_npu_are_accepted(self):
+    def test_only_packed_int8_readers_on_npu_are_accepted(self):
         with override_platform(is_cuda=True, is_npu=False):
             with self.assertRaisesRegex(ValueError, "Ascend NPUs only"):
                 self._check()
         with override_platform(is_npu=True):
             with self.assertRaisesRegex(ValueError, "not a DSA model"):
                 self._check(arch="Qwen3ForCausalLM")
+            with self.assertRaisesRegex(ValueError, "not a DSA model"):
+                self._check(arch="DeepseekV4ForCausalLM", model_type="deepseek_v4")
+            self._check(arch="DeepseekV4ForCausalLM", model_type="deepseek_v41")
             self._check()
 
     def test_the_reader_rope_width_and_compute_dtype_are_required(self):
@@ -4186,6 +4172,12 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
                 self._check(qk_rope_head_dim=32)
             with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
                 self._check(dtype=torch.float16)
+            with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
+                self._check(
+                    arch="DeepseekV4ForCausalLM",
+                    model_type="deepseek_v41",
+                    dtype=torch.float16,
+                )
 
     def test_rope0_requires_the_regular_int8_kv_writer(self):
         with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(True):
@@ -4216,47 +4208,6 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
                 attn_cp_size=2,
                 enable_hierarchical_cache=True,
                 disaggregation_decode_retraction_backup="host_pool",
-            )
-
-
-class TestDeepseekV4KvCacheDtype(CustomTestCase):
-    def _resolve(self, *, model_type, device, kv_cache_dtype):
-        view = SimpleNamespace(kv_cache_dtype=kv_cache_dtype, device=device)
-        hf_config = SimpleNamespace(
-            architectures=["DeepseekV4ForCausalLM"], model_type=model_type
-        )
-        with patch(
-            "sglang.srt.arg_groups.overrides.model_config_of",
-            return_value=SimpleNamespace(hf_config=hf_config),
-        ):
-            return _deepseek_v4_kv_cache_dtype(view)
-
-    def test_npu_v41_keeps_explicit_int8_and_defaults_to_bf16(self):
-        self.assertEqual(
-            self._resolve(
-                model_type="deepseek_v41", device="npu", kv_cache_dtype="int8"
-            ),
-            {},
-        )
-        self.assertEqual(
-            self._resolve(
-                model_type="deepseek_v41", device="npu", kv_cache_dtype="auto"
-            ),
-            {"kv_cache_dtype": "bfloat16"},
-        )
-        self.assertEqual(
-            self._resolve(
-                model_type="deepseek_v41", device="npu", kv_cache_dtype="bfloat16"
-            ),
-            {},
-        )
-
-    def test_int8_is_rejected_outside_v41_on_npu(self):
-        with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1 only"):
-            self._resolve(model_type="deepseek_v4", device="npu", kv_cache_dtype="int8")
-        with self.assertRaisesRegex(ValueError, "Ascend NPUs only"):
-            self._resolve(
-                model_type="deepseek_v41", device="cuda", kv_cache_dtype="int8"
             )
 
 

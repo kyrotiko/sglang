@@ -3065,9 +3065,6 @@ class TestBackendInit(CustomTestCase):
                 patch.object(
                     dsv4, "_dsv41_a3_compressor_kernel", return_value=MagicMock()
                 ),
-                patch.object(
-                    dsv4, "_dsv41_a3_c8_attention_op", return_value=MagicMock()
-                ),
             ):
                 return dsv4.DeepseekV4AscendAttnBackend(runner)
 

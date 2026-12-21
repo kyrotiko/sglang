@@ -222,7 +222,7 @@ class TestRowLayout(CustomTestCase):
             NPUDSV4KVLayout.V41_C8.indexer_kv_info(128),
             NPUDSV4KVLayout.V41_BF16.indexer_kv_info(128),
         )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(ValueError, "512-dim latent"):
             NPUDSV4KVLayout.V41_C8.kv_info(384, 64)
 
     def test_c8_layout_resolver_and_a5_rejection(self):
@@ -242,7 +242,7 @@ class TestRowLayout(CustomTestCase):
             resolve_v41_kv_layout(
                 compress_ratio=0, is_arch35=True, kv_cache_dtype=torch.int8
             )
-        with self.assertRaisesRegex(ValueError, "compression ratios"):
+        with self.assertRaisesRegex(ValueError, "compression ratio"):
             resolve_v41_kv_layout(
                 compress_ratio=4, is_arch35=False, kv_cache_dtype=torch.bfloat16
             )
@@ -1444,7 +1444,6 @@ class TestLowRatioC8Attention(CustomTestCase):
         self,
         *,
         ratio=2,
-        topk_indices=True,
         query_tokens=None,
         out_cache_loc=(200, 201),
         sinks=(0.0, 1.0),
@@ -1471,42 +1470,36 @@ class TestLowRatioC8Attention(CustomTestCase):
         backend = _low_ratio_backend(window=4)
         backend._dsv41_c8 = True
         backend._dsv4_index_topk = 3
-        fm_fields = dict(
-            actual_seq_lengths_q_pa=(
-                torch.tensor([0, 1], dtype=torch.int32)
-                if query_tokens == 1
-                else torch.tensor([0, 1, 2], dtype=torch.int32)
-            ),
-            actual_seq_lengths_q_pa_cpu=(
-                torch.tensor([0, 1], dtype=torch.int32)
-                if query_tokens == 1
-                else torch.tensor([0, 1, 2], dtype=torch.int32)
-            ),
-            swa_page_table=torch.tensor([[5, 6], [7, 8]], dtype=torch.int32),
-            dsv41_win_sparse_indices=torch.tensor(
-                [[[1, 0, -1, -1]], [[2, 1, 0, -1]]], dtype=torch.int32
-            ),
-            c2_page_table=torch.tensor([[5, 6], [7, 8]], dtype=torch.int32),
-            # C8 does not look up MQSMLA dispatch tables.
-            kernel_metadata={},
-        )
-        if topk_indices:
-            fm_fields["c2_topk_indices"] = torch.tensor(
-                [[0, 1, 2], [3, 4, -1]], dtype=torch.int32
+        cu_q = torch.arange(t + 1, dtype=torch.int32)
+        fm = backend.forward_metadata
+        fm.actual_seq_lengths_q_pa = fm.actual_seq_lengths_q_pa_cpu = cu_q
+        fm.swa_page_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)[:t]
+        fm.dsv41_win_sparse_indices = torch.tensor(
+            [[[1, 2, 3, 4]], [[2, 3, 4, 5]]], dtype=torch.int32
+        )[:t]
+        if ratio:
+            setattr(
+                fm,
+                f"c{ratio}_page_table",
+                torch.tensor([[4, 3], [2, 1]], dtype=torch.int32)[:t],
             )
-        backend.forward_metadata = SimpleNamespace(**fm_fields)
-        swa_buffer = torch.zeros((1, 4, 1, 528), dtype=torch.int8)
-        cmp_buffer = torch.zeros((1, 2, 1, 528), dtype=torch.int8)
+            setattr(
+                fm,
+                f"c{ratio}_topk_indices",
+                torch.tensor([[1, 0, -1], [2, 1, 0]], dtype=torch.int32)[:t],
+            )
+        swa_buffer = torch.zeros((5, 4, 1, 528), dtype=torch.int8)
+        cmp_buffer = torch.zeros((5, 2 if ratio == 2 else 4, 1, 528), dtype=torch.int8)
         backend.token_to_kv_pool = SimpleNamespace(
             get_swa_buffer=lambda lid: swa_buffer,
             get_compress_buffer=lambda lid, compressed: cmp_buffer,
         )
         layer = SimpleNamespace(layer_id=3, scaling=0.125)
         batch = SimpleNamespace(
-            positions=torch.tensor([6, 6], dtype=torch.int64),
-            seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+            positions=torch.tensor([4, 5], dtype=torch.int64)[:t],
+            seq_lens=torch.tensor([5, 6], dtype=torch.int32)[:t],
             out_cache_loc=torch.tensor(out_cache_loc, dtype=torch.int64),
-            batch_size=2,
+            batch_size=t,
             forward_mode=ForwardMode.EXTEND if query_tokens == 1 else None,
         )
         q = torch.zeros(2, h, 512, dtype=torch.bfloat16)
@@ -1514,7 +1507,10 @@ class TestLowRatioC8Attention(CustomTestCase):
         with (
             patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
             patch.object(
-                dsv4_backend, "_dsv41_a3_c8_attention_op", return_value=reader
+                dsv4_backend.npu_attention_ops,
+                "kv_quant_sparse_flash_attention",
+                reader,
+                create=True,
             ),
         ):
             out = backend._forward_low_ratio_attention(
@@ -1536,59 +1532,36 @@ class TestLowRatioC8Attention(CustomTestCase):
             self.assertEqual(kwargs["scale_value"], layer.scaling)
             self.assertIs(kwargs["return_softmax_lse"], True)
         self.assertEqual(win["actual_seq_lengths_kv"].tolist(), [5, 6])
-        self.assertEqual(win["block_table"].tolist(), [[5, 6], [7, 8]])
+        self.assertEqual(win["block_table"].tolist(), [[1, 2], [3, 4]])
         self.assertEqual(
             win["sparse_indices"].tolist(),
-            [[[1, 0, -1, -1]], [[2, 1, 0, -1]]],
+            [[[1, 2, 3, 4]], [[2, 3, 4, 5]]],
         )
         self.assertEqual(cmp["actual_seq_lengths_kv"].tolist(), [2, 3])
-        self.assertEqual(cmp["block_table"].tolist(), [[5, 6], [7, 8]])
+        self.assertEqual(cmp["block_table"].tolist(), [[4, 3], [2, 1]])
         self.assertEqual(cmp["sparse_indices"].shape, (2, 1, 3))
-        self.assertEqual(cmp["sparse_indices"].tolist(), [[[0, 1, 2]], [[3, 4, -1]]])
-        # Head 0 sink=0, head 1 sink=1; global max is 2 on both heads.
-        w_o = 2.0 * torch.exp(torch.tensor(1.0 - 2.0))
-        w_c = 1.0
-        expected = []
-        for sink in (0.0, 1.0):
-            w_s = torch.exp(torch.tensor(sink - 2.0))
-            expected.append((2.0 * w_o + 6.0 * w_c) / (w_o + w_c + w_s))
-        expected = torch.tensor(expected, dtype=torch.float32)
-        for row in range(2):
-            for head in range(2):
-                self.assertTrue(
-                    torch.allclose(
-                        out[row, head].float(),
-                        expected[head].expand(512),
-                        atol=0.02,
-                        rtol=0.01,
-                    )
-                )
+        self.assertEqual(cmp["sparse_indices"].tolist(), [[[1, 0, -1]], [[2, 1, 0]]])
+        # Two window logits of 1, one compressed logit of 2, and one sink per head.
+        logits = torch.tensor([[1.0, 1.0, 2.0, 0.0], [1.0, 1.0, 2.0, 1.0]])
+        expected = logits.softmax(-1) @ torch.tensor([2.0, 2.0, 6.0, 0.0])
+        torch.testing.assert_close(
+            out.float(), expected[None, :, None].expand_as(out), atol=0.02, rtol=0.01
+        )
 
     def test_window_only_ratio_skips_the_compressed_reader_and_still_applies_sink(self):
         calls, out, _, _, _ = self._run(ratio=0)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["sparse_indices"].shape, (2, 1, 4))
-        expected = []
-        for sink in (0.0, 1.0):
-            m = max(1.0, sink)
-            w_o = 2.0 * torch.exp(torch.tensor(1.0 - m))
-            w_s = torch.exp(torch.tensor(sink - m))
-            expected.append(2.0 * w_o / (w_o + w_s))
-        expected = torch.tensor(expected, dtype=torch.float32)
-        for row in range(2):
-            for head in range(2):
-                self.assertTrue(
-                    torch.allclose(
-                        out[row, head].float(),
-                        expected[head].expand(512),
-                        atol=0.02,
-                        rtol=0.01,
-                    )
-                )
+        logits = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
+        expected = logits.softmax(-1) @ torch.tensor([2.0, 2.0, 0.0])
+        torch.testing.assert_close(
+            out.float(), expected[None, :, None].expand_as(out), atol=0.02, rtol=0.01
+        )
 
-    def test_c8_missing_topk_indices_fails_loudly(self):
-        with self.assertRaisesRegex(RuntimeError, "topk_indices"):
-            self._run(ratio=2, topk_indices=False)
+    def test_c1_uses_the_compressed_pool_without_halving_lengths(self):
+        calls, _, _, _, cmp_buffer = self._run(ratio=1)
+        self.assertIs(calls[1]["packed_kv"], cmp_buffer)
+        self.assertEqual(calls[1]["actual_seq_lengths_kv"].tolist(), [5, 6])
+        self.assertEqual(calls[1]["block_table"].tolist(), [[4, 3], [2, 1]])
 
     def test_padded_rows_are_zeroed(self):
         calls, out, _, _, _ = self._run(
@@ -1606,53 +1579,36 @@ class TestLowRatioC8Attention(CustomTestCase):
 
 
 class TestLowRatioC8Combine(CustomTestCase):
+    @staticmethod
+    def _side(value, maximum, total):
+        return (
+            torch.full((1, 1, 3), value, dtype=torch.bfloat16),
+            torch.full((1, 1, 1), maximum, dtype=torch.float32),
+            torch.full((1, 1, 1), total, dtype=torch.float32),
+        )
+
     def test_empty_side_is_ignored_and_sink_enters_once(self):
-        combine = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides
-        out = combine(
-            ori_out=torch.full((1, 2, 3), 99.0, dtype=torch.bfloat16),
-            ori_max=torch.full((1, 1, 2), 99.0, dtype=torch.float32),
-            ori_sum=torch.zeros((1, 1, 2), dtype=torch.float32),
-            cmp_out=torch.full((1, 2, 3), 6.0, dtype=torch.bfloat16),
-            cmp_max=torch.full((1, 1, 2), 2.0, dtype=torch.float32),
-            cmp_sum=torch.ones((1, 1, 2), dtype=torch.float32),
-            sinks=torch.zeros(2, dtype=torch.float32),
+        out = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides(
+            self._side(99, 999, 0), self._side(6, 2, 1), torch.zeros(1)
         )
         expected = 6.0 / (1.0 + torch.exp(torch.tensor(-2.0)))
-        self.assertTrue(
-            torch.allclose(out.float(), expected.expand(1, 2, 3), atol=0.02)
+        torch.testing.assert_close(
+            out.float(), expected.expand_as(out), atol=0.02, rtol=0
         )
 
     def test_both_empty_sides_return_zero(self):
-        combine = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides
-        out = combine(
-            ori_out=torch.ones((1, 1, 3), dtype=torch.bfloat16),
-            ori_max=torch.zeros((1, 1, 1), dtype=torch.float32),
-            ori_sum=torch.zeros((1, 1, 1), dtype=torch.float32),
-            cmp_out=torch.ones((1, 1, 3), dtype=torch.bfloat16),
-            cmp_max=torch.zeros((1, 1, 1), dtype=torch.float32),
-            cmp_sum=torch.zeros((1, 1, 1), dtype=torch.float32),
-            sinks=torch.zeros(1, dtype=torch.float32),
+        empty = self._side(1, 0, 0)
+        out = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides(
+            empty, empty, torch.zeros(1)
         )
         self.assertTrue(torch.all(out == 0))
 
-    def test_both_sides_and_a_finite_sink_weight(self):
-        combine = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides
-        out = combine(
-            ori_out=torch.full((1, 1, 1), 2.0, dtype=torch.bfloat16),
-            ori_max=torch.ones((1, 1, 1), dtype=torch.float32),
-            ori_sum=torch.full((1, 1, 1), 2.0, dtype=torch.float32),
-            cmp_out=torch.full((1, 1, 1), 6.0, dtype=torch.bfloat16),
-            cmp_max=torch.full((1, 1, 1), 2.0, dtype=torch.float32),
-            cmp_sum=torch.ones((1, 1, 1), dtype=torch.float32),
-            sinks=torch.zeros(1, dtype=torch.float32),
+    def test_large_equal_logits_keep_the_weighted_mean(self):
+        out = LowRatioCompressAscendBackendMixin._combine_dsv41_c8_sides(
+            self._side(2, 1000, 2), self._side(6, 1000, 1), torch.tensor([1000.0])
         )
-        w_o = 2.0 * torch.exp(torch.tensor(-1.0))
-        w_c = 1.0
-        w_s = torch.exp(torch.tensor(-2.0))
-        expected = (2.0 * w_o + 6.0 * w_c) / (w_o + w_c + w_s)
-        self.assertTrue(
-            torch.allclose(out.float(), expected.expand(1, 1, 1), atol=0.02)
-        )
+        # Equal logits give (2 + 2 + 6 + 0) / 4, even at 1000.
+        self.assertTrue(torch.all(out == 2.5))
 
 
 class TestCompressedRowIdentity(CustomTestCase):
@@ -2092,7 +2048,7 @@ class TestV41PoolWritePath(CustomTestCase):
         # replace that name.
         recorder = MagicMock(name="kv_compress_epilog_v2")
         with patch.object(dsv4_memory_pool, "kv_compress_epilog_v2", recorder):
-            DSV4NPUTokenToKVPool._write_dsv41_packed_kv(
+            DSV4NPUTokenToKVPool._write_dsv41_kv(
                 self._SELF, buf=buf, loc=loc, cache=cache, layout=layout
             )
         return recorder
@@ -2189,7 +2145,7 @@ class TestV41PoolWriteDispatch(CustomTestCase):
         pool = _dsv41_llm_pool(320, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
         ns = self._ns(ratio=2, pool=pool)
         writer = MagicMock()
-        ns._write_dsv41_packed_kv = writer
+        ns._write_dsv41_kv = writer
         kv = SimpleNamespace(device=SimpleNamespace(type="npu"))
         loc = torch.tensor([1, 2], dtype=torch.int64)
         DSV4NPUTokenToKVPool.set_compress_buffer(ns, 7, loc, kv, None, False)
@@ -2204,7 +2160,7 @@ class TestV41PoolWriteDispatch(CustomTestCase):
     def test_compress_buffer_rejects_a_scale_for_the_v41_row(self):
         pool = _dsv41_llm_pool(320, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
         ns = self._ns(ratio=1, pool=pool)
-        ns._write_dsv41_packed_kv = MagicMock()
+        ns._write_dsv41_kv = MagicMock()
         kv = SimpleNamespace(device=SimpleNamespace(type="npu"))
         with self.assertRaisesRegex(AssertionError, "not from a separate scale"):
             DSV4NPUTokenToKVPool.set_compress_buffer(
@@ -2222,7 +2178,7 @@ class TestV41PoolWriteDispatch(CustomTestCase):
             swa_kv_pool=pool, _swa_local_layer_id=lambda layer_id: layer_id
         )
         writer = MagicMock()
-        ns._write_dsv41_packed_kv = writer
+        ns._write_dsv41_kv = writer
         loc = torch.tensor([3], dtype=torch.int64)
         cache = torch.zeros(1, 1, 512, dtype=torch.bfloat16)
         DSV4NPUTokenToKVPool.set_swa_buffer(ns, 0, loc, cache)
@@ -2943,7 +2899,9 @@ class TestVerifyGraphRefresh(CustomTestCase):
 
 
 class TestC8GraphMetadata(CustomTestCase):
-    def test_a3_c8_skips_smla_tables_and_refreshes_window_buffers(self):
+    @patch.object(dsv4_backend, "is_npu_arch35", lambda: False)
+    @patch.object(dsv4_backend, "_dsv41_a3_ops")
+    def test_a3_c8_skips_smla_tables_and_refreshes_window_buffers(self, a3_ops):
         backend = _low_ratio_backend(ratios=(1, 2))
         backend._dsv41_c8 = True
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
@@ -2953,57 +2911,36 @@ class TestC8GraphMetadata(CustomTestCase):
             actual_seq_lengths_kv=torch.tensor([4, 5], dtype=torch.int32),
             kernel_metadata={},
         )
-        a3_ops = SimpleNamespace(
-            metadata=MagicMock(
-                side_effect=AssertionError("C8 must not probe SMLA metadata")
-            )
+        backend._init_dsv41_graph_metadata(
+            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
         )
-        with (
-            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
-            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
-        ):
-            backend._init_dsv41_graph_metadata(
-                metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
-            )
         self.assertEqual(metadata.kernel_metadata, {})
-        self.assertEqual(metadata.dsv41_win_sparse_indices.shape, (2, 1, 128))
-        self.assertEqual(metadata.dsv41_win_topk_length.shape, (2, 1))
-        a3_ops.metadata.assert_not_called()
+        indices = metadata.dsv41_win_sparse_indices
+        lengths = metadata.dsv41_win_topk_length
+        self.assertEqual(indices.shape, (2, 1, 128))
+        self.assertEqual(lengths.shape, (2, 1))
 
         backend.forward_metadata = metadata
         batch = _batch(
-            positions=[3, 4],
-            out_cache_loc=[205, 208],
-            seq_lens=[4, 5],
-            batch_size=2,
+            positions=[3, 4], out_cache_loc=[205, 208], seq_lens=[4, 5], batch_size=2
         )
-        with (
-            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
-            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
-        ):
-            out = backend._dsv41_attention_kernel_metadata(batch)
-        self.assertEqual(out, {})
-        self.assertEqual(metadata.dsv41_win_topk_length.tolist(), [[4], [5]])
-        self.assertEqual(
-            metadata.dsv41_win_sparse_indices[0, 0].tolist(),
-            [0, 1, 2, 3] + [-1] * 124,
-        )
-        self.assertEqual(
-            metadata.dsv41_win_sparse_indices[1, 0, :6].tolist(),
-            [0, 1, 2, 3, 4, -1],
-        )
-        a3_ops.metadata.assert_not_called()
+        self.assertEqual(backend._dsv41_attention_kernel_metadata(batch), {})
+        self.assertEqual(lengths.tolist(), [[4], [5]])
+        self.assertEqual(indices[0, 0].tolist(), [0, 1, 2, 3] + [-1] * 124)
 
-        # The replay refresh uses the same entry point and keeps the graph
-        # buffers' addresses.
-        with (
-            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
-            patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
-        ):
-            ctx = SimpleNamespace(fm=metadata, forward_batch=batch)
-            backend._refresh_graph_kernel_metadata(ctx)
-        self.assertEqual(metadata.dsv41_win_topk_length.tolist(), [[4], [5]])
-        a3_ops.metadata.assert_not_called()
+        # Replay must update values at the addresses bound during capture.
+        replay = _batch(
+            positions=[4, 5], out_cache_loc=[206, 209], seq_lens=[5, 6], batch_size=2
+        )
+        metadata.actual_seq_lengths_kv.copy_(replay.seq_lens)
+        backend._refresh_graph_kernel_metadata(
+            SimpleNamespace(fm=metadata, forward_batch=replay)
+        )
+        self.assertIs(metadata.dsv41_win_sparse_indices, indices)
+        self.assertIs(metadata.dsv41_win_topk_length, lengths)
+        self.assertEqual(lengths.tolist(), [[5], [6]])
+        self.assertEqual(indices[0, 0, :6].tolist(), [0, 1, 2, 3, 4, -1])
+        a3_ops.return_value.metadata.assert_not_called()
 
 
 class TestDs41OperatorResolver(CustomTestCase):

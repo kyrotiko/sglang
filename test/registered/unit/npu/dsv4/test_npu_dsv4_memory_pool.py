@@ -120,6 +120,7 @@ class TestDSV41NPUSingleKVPool(CustomTestCase):
         self.assertEqual(pool.kv_buffer[0].shape, (3, 128, 1, 528))
         self.assertEqual(pool.kv_buffer[0].dtype, torch.int8)
         self.assertEqual(pool.dsv41_row_bytes, 528)
+        self.assertEqual(pool.get_bytes_per_token(), pool.kv_buffer[0][0, 0].nbytes)
         self.assertEqual(pool.bytes_per_page_padded, 128 * 528)
         info = pool.paged_buffer_info()
         self.assertEqual(info.page_slots, 128)
@@ -742,7 +743,7 @@ class TestPackedWrites(CustomTestCase):
         for name, is_v41, loc, cache in cases:
             with self.subTest(case=name), self.assertRaises(RuntimeError):
                 if is_v41:
-                    self.pool._write_dsv41_packed_kv(
+                    self.pool._write_dsv41_kv(
                         buf=self.buf,
                         loc=loc,
                         cache=cache,
@@ -765,7 +766,7 @@ class TestPackedWrites(CustomTestCase):
             ),
             (
                 "dsv41",
-                lambda: self.pool._write_dsv41_packed_kv(
+                lambda: self.pool._write_dsv41_kv(
                     buf=self.buf,
                     loc=loc,
                     cache=cache,
@@ -790,7 +791,7 @@ class TestPackedWrites(CustomTestCase):
 
     def test_dsv41_write_passes_quant_contract(self):
         with patch.object(pool_mod, "kv_compress_epilog_v2") as epilog:
-            self.pool._write_dsv41_packed_kv(
+            self.pool._write_dsv41_kv(
                 buf=self.buf,
                 loc=torch.tensor([0]),
                 cache=torch.zeros(1, 576),
@@ -813,6 +814,10 @@ class TestC8Writes(CustomTestCase):
     def test_c8_write_packs_quantized_latent_and_fp32_scales(self):
         buf = torch.zeros(3, 4, 1, 528, dtype=torch.int8)
         pool = self._pool(buf)
+        cmp = torch.zeros(3, 2, 1, 528, dtype=torch.int8)
+        pool.layer_mapping = {
+            0: _layer_item(2, _v41_single_pool(cmp, NPUDSV4KVLayout.V41_C8))
+        }
         seen = {}
 
         def dynamic_quant(x, dst_type):
@@ -832,13 +837,16 @@ class TestC8Writes(CustomTestCase):
             SimpleNamespace(dynamic_quant=dynamic_quant),
             create=True,
         ):
-            pool.set_swa_buffer(0, torch.tensor([3, 0]), cache)
+            pool.set_swa_buffer(0, torch.tensor([5, 0]), cache)
+            pool.set_compress_buffer(0, torch.tensor([2, -1]), cache, None, False)
 
         self.assertEqual(
             seen, {"shape": (8, 128), "dtype": torch.bfloat16, "dst_type": torch.int8}
         )
         flat = buf.flatten(0, 1)
-        row = flat[3, 0]
+        row = flat[5, 0]
+        self.assertTrue(torch.equal(cmp[1, 0, 0], row))
+        self.assertTrue(torch.all(cmp[0] == 0))
         self.assertEqual(row.dtype, torch.int8)
         self.assertTrue(torch.all(row[:512] == 7))
         scales = row[512:].contiguous().view(torch.float32)
@@ -848,39 +856,20 @@ class TestC8Writes(CustomTestCase):
         # Slot 0 is the reserved padding row, not live KV: keep it zeroed.
         self.assertTrue(torch.all(flat[0] == 0))
 
-    def test_c8_write_rejects_wrong_row_or_input_shape(self):
+    def test_c8_write_rejects_wrong_input_shape(self):
         pool = self._pool(torch.zeros(3, 4, 1, 528, dtype=torch.int8))
-        with self.assertRaisesRegex(RuntimeError, "528"):
-            pool._write_dsv41_c8_rows(
-                buf=torch.zeros(3, 4, 1, 512, dtype=torch.int8),
-                loc=torch.tensor([3]),
-                cache=torch.ones(1, 512),
-            )
         with self.assertRaisesRegex(RuntimeError, "last dim 512"):
-            pool._write_dsv41_c8_rows(
-                buf=torch.zeros(3, 4, 1, 528, dtype=torch.int8),
-                loc=torch.tensor([3]),
-                cache=torch.ones(1, 511),
-            )
+            pool.set_swa_buffer(0, torch.tensor([4]), torch.ones(1, 511))
         with self.assertRaisesRegex(RuntimeError, "one slot per token"):
-            pool._write_dsv41_c8_rows(
-                buf=torch.zeros(3, 4, 1, 528, dtype=torch.int8),
-                loc=torch.tensor([3, 4]),
-                cache=torch.ones(1, 512),
-            )
+            pool.set_swa_buffer(0, torch.tensor([4, 5]), torch.ones(1, 512))
 
     def test_empty_c8_write_skips_quantization(self):
         pool = self._pool(torch.zeros(3, 4, 1, 528, dtype=torch.int8))
-        quant = MagicMock()
-        with patch.object(
-            pool_mod, "npu_quant_ops", SimpleNamespace(dynamic_quant=quant), create=True
-        ):
-            pool._write_dsv41_c8_rows(
-                buf=torch.zeros(3, 4, 1, 528, dtype=torch.int8),
-                loc=torch.zeros(0, dtype=torch.int64),
-                cache=torch.zeros(0, 512),
+        with patch.object(pool_mod, "npu_quant_ops") as ops:
+            pool.set_swa_buffer(
+                0, torch.empty(0, dtype=torch.long), torch.empty(0, 512)
             )
-        quant.assert_not_called()
+        ops.dynamic_quant.assert_not_called()
 
 
 class TestRadixNormRopeWrite(CustomTestCase):
@@ -990,16 +979,6 @@ class TestSetCompressBuffer(CustomTestCase):
             pool.set_compress_buffer(0, torch.tensor([0]), self._npu_kv(), None, False)
         epilog.assert_called_once()
         self.assertEqual(epilog.call_args.kwargs["quant_mode"], "mxfp4_bf16")
-
-    def test_v41_c8_compress_write_routes_to_c8_writer(self):
-        buf = torch.zeros(2, 2, 1, 528, dtype=torch.int8)
-        compress_pool = _v41_single_pool(buf, NPUDSV4KVLayout.V41_C8)
-        pool = self._pool(2, compress_pool=compress_pool)
-        pool._write_dsv41_c8_rows = MagicMock()
-        loc = torch.tensor([1])
-        kv = self._npu_kv(rows=1, dim=512)
-        pool.set_compress_buffer(0, loc, kv, None, False)
-        pool._write_dsv41_c8_rows.assert_called_once_with(buf=buf, loc=loc, cache=kv)
 
     def test_v4_fp8_packed_write(self):
         compress_pool = SimpleNamespace(

@@ -5,7 +5,7 @@ import logging
 import math
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import torch
 import torch.nn.functional as F
@@ -49,6 +49,9 @@ from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+        DSV4NPUTokenToKVPool,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -196,14 +199,6 @@ def _dsv41_a3_compressor_kernel():
     from sgl_kernel_npu.operators.attention import compressor_v2
 
     return compressor_v2
-
-
-@functools.cache
-def _dsv41_a3_c8_attention_op():
-    """Packed 528-byte C8 sparse-attention reader (RoPE0 A3 INT8 record)."""
-    from sgl_kernel_npu.operators.attention import kv_quant_sparse_flash_attention
-
-    return kv_quant_sparse_flash_attention
 
 
 @torch.library.custom_op("sglang::dsv41_a3_compressor", mutates_args=("state_cache",))
@@ -1356,6 +1351,11 @@ class LowRatioCompressAscendBackendMixin:
     step, because ``indexer_prologue_k`` projects the index K from that latent.
     """
 
+    forward_metadata: ForwardMetadata
+    token_to_kv_pool: DSV4NPUTokenToKVPool
+    page_size: int
+    _dsv41_c8 = False
+
     # Instance value when the V4.1 prefill-graph contract is active; this class
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
@@ -2205,12 +2205,11 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """MQSMLA dispatch tables: ``win`` (ratio 0) plus ``c{r}a`` (ratio 1/2)."""
         fm = self.forward_metadata
+        if self._dsv41_c8:
+            # C8 reads the window indices directly, without an MLA dispatch table.
+            self._dsv41_window_indices(forward_batch)
+            return {}
         if not is_npu_arch35():
-            if self._dsv41_c8:
-                # The C8 reader takes explicit indices directly and needs no
-                # dispatch table; refresh the window buffers like the A5 pass.
-                self._dsv41_window_indices(forward_batch)
-                return {}
             out = {}
             for ratio in (0, *self._dsv41_low_ratios()):
                 key = "win_metadata" if ratio == 0 else f"c{ratio}a_metadata"
@@ -2355,182 +2354,86 @@ class LowRatioCompressAscendBackendMixin:
 
     @staticmethod
     def _combine_dsv41_c8_sides(
-        *,
-        ori_out: torch.Tensor,
-        ori_max: torch.Tensor,
-        ori_sum: torch.Tensor,
+        window: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compressed: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
         sinks: torch.Tensor,
-        cmp_out: Optional[torch.Tensor] = None,
-        cmp_max: Optional[torch.Tensor] = None,
-        cmp_sum: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Merge the window and compressed C8 reader passes into one softmax.
+        """Merge normalized outputs using the reader's [1, T, H] FP32 statistics."""
 
-        Each pass returns its normalized BF16 output plus [1, T, H] FP32
-        max/sum statistics; ``sinks`` [H] enters the denominator once.
-        """
-        t, h = int(ori_out.shape[0]), int(ori_out.shape[1])
-        fp32 = torch.float32
+        def unpack(side):
+            out, maximum, total = side
+            # An empty side must not determine the common softmax maximum.
+            return out, maximum[0].masked_fill(total[0] == 0, -torch.inf), total[0]
 
-        def _side_stats(out, stats_max, stats_sum, side):
-            if (
-                out.shape[:2] != (t, h)
-                or stats_max.shape != (1, t, h)
-                or stats_sum.shape != (1, t, h)
-            ):
-                raise RuntimeError(
-                    f"DeepSeek-V4.1 C8 {side} reader returned "
-                    f"out={tuple(out.shape)} max={tuple(stats_max.shape)} "
-                    f"sum={tuple(stats_sum.shape)}; expected out=({t}, {h}, ...), "
-                    f"max=sum=(1, {t}, {h})."
-                )
-            valid = stats_sum[0] > 0
-            side_max = torch.where(
-                valid,
-                stats_max[0].to(fp32),
-                torch.full((t, h), float("-inf"), dtype=fp32, device=stats_max.device),
-            )
-            return valid, side_max, stats_sum[0].to(fp32)
+        win_out, win_max, win_sum = unpack(window)
+        sinks = sinks.reshape(1, win_out.shape[1])
+        m = torch.maximum(win_max, sinks)
+        if compressed is not None:
+            cmp_out, cmp_max, cmp_sum = unpack(compressed)
+            m = torch.maximum(m, cmp_max)
 
-        ori_valid, ori_m, ori_s = _side_stats(ori_out, ori_max, ori_sum, "window")
-        m = torch.maximum(ori_m, sinks.to(fp32).reshape(1, h))
-        cmp_valid = cmp_m = cmp_s = None
-        if cmp_out is not None:
-            if cmp_max is None or cmp_sum is None:
-                raise RuntimeError(
-                    "DeepSeek-V4.1 C8 compressed side is missing its softmax "
-                    "statistics."
-                )
-            cmp_valid, cmp_m, cmp_s = _side_stats(
-                cmp_out, cmp_max, cmp_sum, "compressed"
-            )
-            m = torch.maximum(m, cmp_m)
-        ori_w = torch.where(
-            ori_valid, torch.exp(ori_m - m) * ori_s, torch.zeros_like(m)
-        )
-        numer = ori_out.to(fp32) * ori_w.unsqueeze(-1)
-        denom = ori_w
-        if cmp_out is not None:
-            cmp_w = torch.where(
-                cmp_valid, torch.exp(cmp_m - m) * cmp_s, torch.zeros_like(m)
-            )
-            numer = numer + cmp_out.to(fp32) * cmp_w.unsqueeze(-1)
-            denom = denom + cmp_w
-        sink_max = sinks.to(fp32).reshape(1, h)
-        denom = denom + torch.exp(sink_max - m)
-        out = torch.where(
-            (denom > 0).unsqueeze(-1),
-            numer / denom.clamp_min(torch.finfo(fp32).tiny).unsqueeze(-1),
-            torch.zeros_like(numer),
-        )
-        return out.to(ori_out.dtype)
+        win_weight = torch.exp(win_max - m) * win_sum
+        numer = win_out.float() * win_weight.unsqueeze(-1)
+        denom = win_weight
+        if compressed is not None:
+            cmp_weight = torch.exp(cmp_max - m) * cmp_sum
+            numer = numer + cmp_out.float() * cmp_weight.unsqueeze(-1)
+            denom = denom + cmp_weight
+        # The sink contributes once, to the denominator only.
+        denom = (denom + torch.exp(sinks - m)).unsqueeze(-1)
+        return torch.where(denom > 0, numer / denom, 0).to(win_out.dtype)
 
     def _forward_dsv41_c8_attention(
         self,
         q: torch.Tensor,
-        layer,
+        layer: RadixAttention,
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
     ) -> torch.Tensor:
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
-        query_tokens = self._dsv41_a3_query_tokens(forward_batch)
-        attention_q = q if query_tokens is None else q[:query_tokens]
-        t, h = int(attention_q.shape[0]), int(attention_q.shape[1])
+        t, h = q.shape[:2]
         if t == 0:
             return torch.zeros_like(q)
-        if attention_q.dtype != torch.bfloat16:
-            raise RuntimeError(
-                "DeepSeek-V4.1 C8 attention requires a bfloat16 query, got "
-                f"{attention_q.dtype} (layer_id={layer.layer_id})."
-            )
-        if fm.actual_seq_lengths_q_pa is None:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 C8 attention layer_id={layer.layer_id} has no "
-                "actual_seq_lengths_q_pa metadata."
-            )
+
+        # RoPE is already in the 512-dim latent. The reader has no separate tail.
+        query_rope = q.new_empty((t, h, 0))
         query_lens = fm.actual_seq_lengths_q_pa[1:].to(torch.int32)
-        kv_lens = self._dsv41_a3_kv_lengths(forward_batch).to(torch.int32)
-        query_rope = attention_q.new_empty((t, h, 0))
-        win_indices = fm.dsv41_win_sparse_indices
-        if win_indices.shape[0] < t:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 C8 window indices have {win_indices.shape[0]} "
-                f"rows, need {t} (layer_id={layer.layer_id})."
-            )
-        reader = _dsv41_a3_c8_attention_op()
-        win_out, win_max, win_sum = reader(
-            query=attention_q,
-            query_rope=query_rope,
-            packed_kv=pool.get_swa_buffer(layer.layer_id),
-            sparse_indices=win_indices[:t],
-            block_table=fm.swa_page_table.to(torch.int32),
-            actual_seq_lengths_query=query_lens,
-            actual_seq_lengths_kv=kv_lens,
-            scale_value=layer.scaling,
-            return_softmax_lse=True,
-        )
-        cmp_out = cmp_max = cmp_sum = None
-        if compress_ratio > 0:
-            topk = getattr(fm, f"c{compress_ratio}_topk_indices", None)
-            if topk is None:
-                raise RuntimeError(
-                    f"DeepSeek-V4.1 C8 ratio-{compress_ratio} attention has no "
-                    f"c{compress_ratio}_topk_indices; the indexer source layer "
-                    "must run before this layer."
-                )
-            if topk.shape[0] < t:
-                raise RuntimeError(
-                    f"DeepSeek-V4.1 C8 ratio-{compress_ratio} top-k indices have "
-                    f"{topk.shape[0]} rows, need {t}."
-                )
-            cmp_kv = pool.get_compress_buffer(layer.layer_id, False)
-            if cmp_kv is None:
-                raise RuntimeError(
-                    f"DeepSeek-V4.1 C8 ratio-{compress_ratio} layer_id="
-                    f"{layer.layer_id} has no compressed KV buffer."
-                )
-            cmp_out, cmp_max, cmp_sum = reader(
-                query=attention_q,
+        kv_lens = self._dsv41_a3_kv_lengths(forward_batch)
+
+        def read(kv, indices, page_table, lengths):
+            return npu_attention_ops.kv_quant_sparse_flash_attention(
+                query=q,
                 query_rope=query_rope,
-                packed_kv=cmp_kv,
-                sparse_indices=(
-                    topk[:t].to(torch.int32).reshape(t, 1, -1).contiguous()
-                ),
-                block_table=(
-                    getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
-                ),
+                packed_kv=kv,
+                sparse_indices=indices[:t]
+                .to(torch.int32)
+                .reshape(t, 1, indices.shape[-1])
+                .contiguous(),
+                block_table=page_table.to(torch.int32),
                 actual_seq_lengths_query=query_lens,
-                actual_seq_lengths_kv=(kv_lens // compress_ratio).to(torch.int32),
+                actual_seq_lengths_kv=lengths,
                 scale_value=layer.scaling,
                 return_softmax_lse=True,
             )
-        sinks = self._dsv41_attention_sinks(attn_sink, attention_q.device, h)
-        if sinks.numel() != h:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 C8 attention layer_id={layer.layer_id} has "
-                f"{sinks.numel()} sinks for {h} query heads."
+
+        window = read(
+            pool.get_swa_buffer(layer.layer_id),
+            fm.dsv41_win_sparse_indices,
+            fm.swa_page_table,
+            kv_lens,
+        )
+        compressed = None
+        if compress_ratio:
+            compressed = read(
+                pool.get_compress_buffer(layer.layer_id, False),
+                getattr(fm, f"c{compress_ratio}_topk_indices"),
+                getattr(fm, f"c{compress_ratio}_page_table"),
+                kv_lens // compress_ratio,
             )
-        attn_out = self._combine_dsv41_c8_sides(
-            ori_out=win_out,
-            ori_max=win_max,
-            ori_sum=win_sum,
-            cmp_out=cmp_out,
-            cmp_max=cmp_max,
-            cmp_sum=cmp_sum,
-            sinks=sinks,
-        )
-        # Padded graph rows have no real cache slot, even if an operator
-        # leaves the result of a zero-length request unspecified.
-        live = (
-            forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-            >= self.page_size
-        )
-        attn_out = attn_out.masked_fill(~live[:, None, None], 0)
-        if attn_out.shape[0] < q.shape[0]:
-            attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
-        return attn_out
+        sinks = self._dsv41_attention_sinks(attn_sink, q.device, h)
+        return self._combine_dsv41_c8_sides(window, compressed, sinks)
 
     def _forward_low_ratio_attention(
         self,
@@ -2540,15 +2443,37 @@ class LowRatioCompressAscendBackendMixin:
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
     ) -> torch.Tensor:
-        """The V4.1 attention body: window side always, compressed side when
-        ``compress_ratio > 0``.
-        """
+        query_tokens = self._dsv41_a3_query_tokens(forward_batch)
+        attention_q = q if query_tokens is None else q[:query_tokens]
+        reader = (
+            self._forward_dsv41_c8_attention
+            if self._dsv41_c8
+            else self._forward_dsv41_mla
+        )
+        attn_out = reader(attention_q, layer, forward_batch, attn_sink, compress_ratio)
+        if is_npu_arch35():
+            return attn_out
+
+        # Both A3 readers leave padded graph rows without a live cache slot.
+        live = (
+            forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+            >= self.page_size
+        )
+        attn_out = attn_out.masked_fill(~live[:, None, None], 0)
+        if attn_out.shape[0] < q.shape[0]:
+            attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
+        return attn_out
+
+    def _forward_dsv41_mla(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        attn_sink: Optional[torch.Tensor],
+        compress_ratio: int,
+    ) -> torch.Tensor:
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
-        if self._dsv41_c8:
-            return self._forward_dsv41_c8_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio
-            )
         metadata = fm.kernel_metadata.get(
             "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
         )
@@ -2559,8 +2484,6 @@ class LowRatioCompressAscendBackendMixin:
                 f"available: {list(fm.kernel_metadata.keys())}."
             )
         if not is_npu_arch35():
-            query_tokens = self._dsv41_a3_query_tokens(forward_batch)
-            attention_q = q if query_tokens is None else q[:query_tokens]
             kwargs = self._dsv41_a3_attention_kwargs(forward_batch, compress_ratio)
             if compress_ratio:
                 topk = getattr(fm, f"c{compress_ratio}_topk_indices")
@@ -2572,7 +2495,7 @@ class LowRatioCompressAscendBackendMixin:
                     ),
                 )
             attn_out, _ = _dsv41_a3_ops().attention(
-                attention_q,
+                q,
                 ori_kv=pool.get_swa_buffer(layer.layer_id),
                 ori_block_table=fm.swa_page_table.to(torch.int32),
                 sinks=None if attn_sink is None else attn_sink.reshape(-1).float(),
@@ -2580,17 +2503,6 @@ class LowRatioCompressAscendBackendMixin:
                 softmax_scale=layer.scaling,
                 **kwargs,
             )
-            # Padded graph rows have no real cache slot, even if an operator
-            # leaves the result of a zero-length request unspecified.
-            live = (
-                forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                >= self.page_size
-            )
-            attn_out = attn_out.masked_fill(~live[:, None, None], 0)
-            if attn_out.shape[0] < q.shape[0]:
-                attn_out = F.pad(
-                    attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
-                )
             return attn_out
         # The metadata pass owns A5's explicit window geometry.
         win_indices = fm.dsv41_win_sparse_indices
@@ -2628,10 +2540,10 @@ class LowRatioCompressAscendBackendMixin:
                 )
             # Reserved by the operator; derived so the value stays live.
             compressed_lens = (forward_batch.seq_lens // compress_ratio).to(torch.int32)
-            cmp_kv = pool.get_compress_buffer(layer.layer_id, False).view(torch.uint8)
+            cmp_kv = cast(torch.Tensor, pool.get_compress_buffer(layer.layer_id, False))
             cmp_bt = getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
             attn_kwargs.update(
-                cmp_kv=cmp_kv,
+                cmp_kv=cmp_kv.view(torch.uint8),
                 cmp_sparse_indices=topk.view(-1, 1, topk.shape[-1]).to(torch.int32),
                 cmp_block_table=cmp_bt,
                 # Reserved by the operator.
@@ -2953,9 +2865,9 @@ class LowRatioCompressAscendBackendMixin:
         )
         if not hasattr(metadata, "kernel_metadata") or metadata.kernel_metadata is None:
             metadata.kernel_metadata = {}
+        if self._dsv41_c8:
+            return
         if not is_npu_arch35():
-            if self._dsv41_c8:
-                return
             # BF16 SMLA metadata length is dynamic on newer cann/ops-transformer
             # (aligned to 1024 by available AI Core counts, e.g. 1024 on A3 vs
             # 2048 on older releases). Probe once and size the persistent graph
@@ -3271,7 +3183,6 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
-    _dsv41_c8 = False
 
     def __init__(
         self,
@@ -3321,13 +3232,11 @@ class DeepseekV4AscendAttnBackend(
                 "prefill-graph metadata contracts are generation-exclusive: "
                 f"compress_ratios={list(self._dsv4_compress_ratios)}."
             )
-        self._dsv41_c8 = False
         if self._dsv4_has_low_ratio:
             swa_pool = self.token_to_kv_pool.swa_kv_pool
             self._dsv41_c8 = (
                 swa_pool is not None and swa_pool.layout is NPUDSV4KVLayout.V41_C8
             )
-        if self._dsv4_has_low_ratio:
             if is_npu_arch35():
                 # MQSMLA fixes N1 = 64 and does not shard query heads over TP.
                 assert self._dsv4_q_head_num == 64, (
@@ -3339,8 +3248,6 @@ class DeepseekV4AscendAttnBackend(
                 try:
                     _dsv41_a3_ops()
                     _dsv41_a3_compressor_kernel()
-                    if self._dsv41_c8:
-                        _dsv41_a3_c8_attention_op()
                 except ImportError as exc:
                     raise ImportError(
                         "DeepSeek-V4.1 on Ascend A3 requires sgl-kernel-npu built "
@@ -5340,8 +5247,7 @@ class DeepseekV4AscendAttnBackend(
                 layer_id=layer.layer_id, swa_k=k, forward_batch=forward_batch
             )
         if self._dsv4_has_low_ratio:
-            # V4.1 uses ds41.mixed_quant_sparse_flash_mla_dsl for every ratio:
-            # both sides are explicit sparse indices, so ratio 0 included.
+            # V4.1 window-only layers use the same reader as compressed layers.
             return self._forward_low_ratio_attention(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )

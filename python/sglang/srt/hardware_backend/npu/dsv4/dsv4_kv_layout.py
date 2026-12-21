@@ -37,6 +37,16 @@ class NPUDSV4KVLayout(str, enum.Enum):
     V41_C8 = "v41_c8"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
+    COMPRESSED_RATIOS = enum.nonmember((1, 2))
+
+    @property
+    def is_v41(self) -> bool:
+        return self in (
+            NPUDSV4KVLayout.V41_BF16,
+            NPUDSV4KVLayout.V41_C8,
+            NPUDSV4KVLayout.V41_SWA_FP8,
+            NPUDSV4KVLayout.V41_CMP_FP4,
+        )
 
     @property
     def is_compressed(self) -> bool:
@@ -94,17 +104,15 @@ class NPUDSV4KVLayout(str, enum.Enum):
         store-dtype elements plus the store dtype.
 
         The arch35 V4 encoding belongs to the runtime quant path (608B on CANN
-        9.2, 640B on 9.1), so its width is not derived here. V4.1 rows are fully
-        quantized by kv_compress_epilog_v2 (no bf16 tail): dataCol = head_dim
-        (mxfp8) or head_dim // 2 (packed mxfp4, two e2m1 per byte), scales are
-        G * bf16. V41_C8 is the 528-byte C8 reader record: 512 INT8 latent
-        values followed by four FP32 group scales at byte offset 512.
+        9.2, 640B on 9.1), so its width is not derived here. On arch35 V4.1,
+        kv_compress_epilog_v2 stores one or two values per byte plus BF16 scales.
         """
         if self in (NPUDSV4KVLayout.V4_BF16, NPUDSV4KVLayout.V41_BF16):
             return nope_dim + rope_dim, torch.bfloat16
         if self is NPUDSV4KVLayout.V41_C8:
             head = nope_dim + rope_dim
-            assert head == 512, f"V41_C8 requires a 512-dim latent, got {head}"
+            if head != 512:
+                raise ValueError(f"V41_C8 requires a 512-dim latent, got {head}")
             scales = head // self.quant_group
             return head + scales * torch.float32.itemsize, torch.int8
         if self is NPUDSV4KVLayout.V4_FP8:
@@ -142,43 +150,19 @@ class NPUDSV4KVLayout(str, enum.Enum):
         return head_dim, 1, torch.int8, torch.float16
 
 
-# Compress ratios whose pool takes the fp4 row: the V4.1 generation. Attached
-# outside the class body — a tuple there would be unpacked into str.__new__
-# during member creation.
-NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
-
-
 def resolve_v41_kv_layout(
     *, compress_ratio: int, is_arch35: bool, kv_cache_dtype: torch.dtype
 ) -> NPUDSV4KVLayout:
-    """Row format of a V4.1 main KV pool (window when ``compress_ratio == 0``).
-
-    The pool and configurator resolve through here; the attention backend
-    follows the SWA pool's layout instead of re-deriving the dtype decision.
-    """
+    """Shared by the V4.1 pool and its memory planner."""
     if compress_ratio not in (0, *NPUDSV4KVLayout.COMPRESSED_RATIOS):
-        raise ValueError(
-            "DeepSeek-V4.1 compression ratios are 0, "
-            f"{NPUDSV4KVLayout.COMPRESSED_RATIOS}; got {compress_ratio}."
-        )
+        raise ValueError(f"Unsupported V4.1 compression ratio: {compress_ratio}")
+    if not is_arch35:
+        return {
+            torch.bfloat16: NPUDSV4KVLayout.V41_BF16,
+            torch.int8: NPUDSV4KVLayout.V41_C8,
+        }[kv_cache_dtype]
     if kv_cache_dtype == torch.int8:
-        if is_arch35:
-            raise ValueError(
-                "DeepSeek-V4.1 --kv-cache-dtype int8 uses the C8 INT8 row "
-                "layout, which requires an Ascend A3 (arch22) NPU; arch35 "
-                "does not read packed INT8 rows. Use --kv-cache-dtype "
-                "bfloat16 or auto."
-            )
-        return NPUDSV4KVLayout.V41_C8
-    if is_arch35:
-        return (
-            NPUDSV4KVLayout.V41_SWA_FP8
-            if compress_ratio == 0
-            else NPUDSV4KVLayout.V41_CMP_FP4
-        )
-    if kv_cache_dtype != torch.bfloat16:
-        raise ValueError(
-            "DeepSeek-V4.1 on Ascend A3 stores bfloat16 or int8 main KV rows; "
-            f"got kv_cache_dtype={kv_cache_dtype}."
-        )
-    return NPUDSV4KVLayout.V41_BF16
+        raise ValueError("DeepSeek-V4.1 --kv-cache-dtype int8 requires Ascend A3.")
+    return (
+        NPUDSV4KVLayout.V41_CMP_FP4 if compress_ratio else NPUDSV4KVLayout.V41_SWA_FP8
+    )
