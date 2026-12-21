@@ -4112,12 +4112,15 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
         arch = "DeepseekV4ForCausalLM"
         cfg = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
         with patch("sglang.srt.arg_groups.overrides.model_config_of", return_value=cfg):
-            for dtype, expected in (
-                ("auto", "bfloat16"),
-                ("int8", "int8"),
-                ("bfloat16", "bfloat16"),
+            for device, dtype, expected in (
+                ("npu", "auto", "bfloat16"),
+                ("npu", "fp8_e4m3", "bfloat16"),
+                ("npu", "bfloat16", "bfloat16"),
+                ("npu", "int8", "int8"),
+                ("cuda", "auto", "fp8_e4m3"),
+                ("cuda", "int8", "int8"),
             ):
-                view = SimpleNamespace(device="npu", kv_cache_dtype=dtype)
+                view = SimpleNamespace(device=device, kv_cache_dtype=dtype)
                 changes = _deepseek_v4_kv_cache_dtype(view)
                 self.assertEqual(changes.get("kv_cache_dtype", dtype), expected)
 

@@ -202,22 +202,28 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
     import torch
 
+    from sglang.srt.configs.deepseek_v41 import DeepseekV41Config
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     model_config = model_config_of(server_args)
-    hf_config = model_config.hf_config
     if model_config.dtype != torch.bfloat16:
         raise ValueError(
             f"--kv-cache-dtype int8 needs a bfloat16 model dtype, got {model_config.dtype}."
         )
-    if hf_config.model_type == "deepseek_v41":
-        return
-    if not is_deepseek_dsa(hf_config):
+
+    hf_config = model_config.hf_config
+    is_dsa = is_deepseek_dsa(hf_config)
+    is_v41 = hf_config.model_type == DeepseekV41Config.model_type
+    if not (is_dsa or is_v41):
         raise ValueError(
             f"{hf_config.architectures[0]} is not a DSA model or DeepSeek-V4.1. "
             "Use --kv-cache-dtype bf16 or auto instead of int8."
         )
-    rope_dim = model_config.qk_rope_head_dim
+    if is_dsa:
+        _validate_dsa_int8_kv_cache(model_config.qk_rope_head_dim)
+
+
+def _validate_dsa_int8_kv_cache(rope_dim: int) -> None:
     if rope_dim not in (0, 64):
         raise ValueError(
             "--kv-cache-dtype int8 needs a DSA model with qk_rope_head_dim "

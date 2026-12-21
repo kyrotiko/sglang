@@ -1222,19 +1222,20 @@ def _deepseek_spec_moe_resolution(view: Any) -> dict:
 
 @register_post_process
 def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
-    """Apply V4 defaults without overriding explicit INT8 before the KV hook."""
+    """Apply V4 defaults. The INT8 KV hook validates platform and model support."""
     model_arch = model_config_of(view).hf_config.architectures[0]
-    if model_arch != "DeepseekV4ForCausalLM" or view.kv_cache_dtype == "int8":
+    if model_arch != "DeepseekV4ForCausalLM":
         return {}
 
     kv_cache_dtype = view.kv_cache_dtype
     if view.device == "npu":
-        kv_cache_dtype = "bfloat16"
+        kv_cache_dtype = "int8" if kv_cache_dtype == "int8" else "bfloat16"
     elif kv_cache_dtype == "auto":
         kv_cache_dtype = "fp8_e4m3"
     assert kv_cache_dtype in [
         "fp8_e4m3",
         "bfloat16",
+        "int8",
     ], f"{kv_cache_dtype} is not supported for {model_arch}"
     if kv_cache_dtype != view.kv_cache_dtype:
         logger.warning(f"Setting KV cache dtype to {kv_cache_dtype} for {model_arch}.")
