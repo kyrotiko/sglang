@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -1382,6 +1383,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         npu=False,
         draft_stages=0,
         kv_cache_dtype=torch.bfloat16,
+        indexer_kv_cache_dtype=None,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -1403,12 +1405,13 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             speculative_algorithm="DSPARK" if draft_stages else None,
             speculative_num_draft_tokens=5 if draft_stages else None,
             speculative_dspark_block_size=5 if draft_stages else None,
+            indexer_kv_cache_dtype=indexer_kv_cache_dtype,
             disaggregation_mode="null",
             disaggregation_decode_extra_slots=0,
             chunked_prefill_size=None,
             enable_hisparse=False,
         )
-        mr.server_args = get_server_args()
+        mr.server_args = resolved_view(get_server_args())
         mr.kv_cache_dtype_str = "int8" if kv_cache_dtype == torch.int8 else "fp8_e4m3"
         mr.kv_cache_dtype = kv_cache_dtype
         mr.model_config.qk_nope_head_dim = 448
@@ -1630,6 +1633,38 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                     planner._get_low_ratio_kv_padding_bytes(256),
                     128 * swa + (128 + 64) * 528 + ((448 - 256) + (256 - 128)) * 256,
                 )
+
+    def test_a3_indexer_int8_changes_only_index_rows_and_reserved_pages(self):
+        for main, row_bytes in ((torch.bfloat16, 1024), (torch.int8, 528)):
+            for indexer, index_bytes in ((None, 256), ("int8", 130)):
+                with (
+                    self.subTest(main=main, indexer=indexer),
+                    patch(
+                        "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                        return_value=False,
+                    ),
+                    self._planner(
+                        "v41",
+                        None,
+                        128,
+                        64,
+                        [0, 1, 2],
+                        [1, 2],
+                        npu=True,
+                        kv_cache_dtype=main,
+                        indexer_kv_cache_dtype=indexer,
+                        draft_stages=3,
+                    ) as planner,
+                ):
+                    swa = 3 * (row_bytes + 1024)
+                    self.assertEqual(planner.bytes_per_swa_token, swa)
+                    self.assertEqual(
+                        planner.bytes_per_full_token, (row_bytes + index_bytes) * 1.5
+                    )
+                    self.assertEqual(
+                        planner._get_low_ratio_kv_padding_bytes(256),
+                        128 * swa + 192 * row_bytes + 320 * index_bytes,
+                    )
 
     def test_a5_v41_c8_is_rejected(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"

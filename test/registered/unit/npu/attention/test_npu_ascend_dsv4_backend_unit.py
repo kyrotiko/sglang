@@ -3025,7 +3025,7 @@ class TestBackendInit(CustomTestCase):
         self.assertFalse(backend.use_captured_forward_metadata_for_breakable_cuda_graph)
 
     def test_v41_c8_pool_layout_selects_the_c8_reader_on_a3(self):
-        def build(swa_layout):
+        def build(swa_layout, indexer_layout=dsv4.NPUDSV4IndexerLayout.BF16):
             cfg = SimpleNamespace(
                 num_attention_heads=8,
                 head_dim=512,
@@ -3048,6 +3048,7 @@ class TestBackendInit(CustomTestCase):
                 self.token_to_kv_pool = SimpleNamespace(
                     compress_state_pools=[],
                     swa_kv_pool=SimpleNamespace(layout=swa_layout),
+                    v41_indexer_layout=indexer_layout,
                 )
 
             with (
@@ -3068,9 +3069,22 @@ class TestBackendInit(CustomTestCase):
             ):
                 return dsv4.DeepseekV4AscendAttnBackend(runner)
 
-        self.assertTrue(build(NPUDSV4KVLayout.V41_C8)._dsv41_c8)
-        self.assertFalse(build(NPUDSV4KVLayout.V41_BF16)._dsv41_c8)
-        self.assertFalse(build(NPUDSV4KVLayout.V41_SWA_FP8)._dsv41_c8)
+        from sglang.srt.hardware_backend.npu.attention import dsv41_int8_indexer
+
+        with patch.object(dsv41_int8_indexer, "indexer_ops") as ops:
+            # A legacy wheel must still work for C8 alone.
+            ops.quant_lightning_indexer = lambda *args, **kwargs: None
+            self.assertTrue(build(NPUDSV4KVLayout.V41_C8)._dsv41_c8)
+            self.assertFalse(build(NPUDSV4KVLayout.V41_BF16)._dsv41_c8)
+            self.assertFalse(build(NPUDSV4KVLayout.V41_SWA_FP8)._dsv41_c8)
+            int8 = dsv4.NPUDSV4IndexerLayout.INT8
+            with self.assertRaisesRegex(RuntimeError, "candidate modes"):
+                build(NPUDSV4KVLayout.V41_C8, int8)
+            ops.quant_lightning_indexer = lambda *, candidate_mode=None: None
+            for layout in (NPUDSV4KVLayout.V41_BF16, NPUDSV4KVLayout.V41_C8):
+                backend = build(layout, int8)
+                self.assertEqual(backend._dsv41_c8, layout is NPUDSV4KVLayout.V41_C8)
+                self.assertIsInstance(backend._int8_indexer, dsv4.A3Int8Indexer)
 
 
 class TestMultiStepDraftBackendInit(CustomTestCase):

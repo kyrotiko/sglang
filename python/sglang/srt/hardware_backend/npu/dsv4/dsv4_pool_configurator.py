@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+    NPUDSV4IndexerLayout,
     NPUDSV4KVLayout,
     pa_nd_num_pages,
     resolve_v41_kv_layout,
@@ -55,8 +56,14 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
             self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
         swa_kv_bytes = self._npu_kv_row_bytes[0]
-        k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(cfg.index_head_dim)
-        c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
+        indexer = NPUDSV4IndexerLayout.for_v4(is_arch35=arch35)
+        c4_indexer_bytes = indexer.row_bytes(cfg.index_head_dim)
+        if self._is_v41:
+            indexer = NPUDSV4IndexerLayout.for_v41(
+                is_arch35=arch35,
+                indexer_kv_cache_dtype=kvc.server_args.indexer_kv_cache_dtype,
+            )
+        self._indexer_layout = indexer
 
         super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
 
@@ -70,12 +77,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     def low_ratio_index_bytes(self) -> int:
         if not self._is_v41:
             return super().low_ratio_index_bytes
-        # The A3 indexer keeps BF16 keys even with C8 main KV.
-        layout = (
-            NPUDSV4KVLayout.V41_BF16 if self._a3_v41 else NPUDSV4KVLayout.V41_CMP_FP4
-        )
-        k, scale, k_dtype, scale_dtype = layout.indexer_kv_info(self.indexer_head_dim)
-        return k * k_dtype.itemsize + scale * scale_dtype.itemsize
+        return self._indexer_layout.row_bytes(self.indexer_head_dim)
 
     def _c2_state_bank_layout(
         self, num_req_slots: int, ring_size: int

@@ -30,10 +30,9 @@ def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
 class NPUDSV4KVLayout(str, enum.Enum):
     V4_BF16 = "v4_bf16"
     V4_FP8 = "v4_fp8"
-    # A3 uses the same unquantized row for SWA and C1/C2, with BF16 index K.
+    # A3 uses the same main row format for SWA and C1/C2.
     V41_BF16 = "v41_bf16"
-    # A3 C8 (`--kv-cache-dtype int8`): 512 INT8 latent values plus four FP32
-    # group scales, shared by SWA and C1/C2, with BF16 index K.
+    # C8 stores 512 INT8 latent values followed by four FP32 group scales.
     V41_C8 = "v41_c8"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
@@ -132,22 +131,43 @@ class NPUDSV4KVLayout(str, enum.Enum):
         )
         return -(-raw // align) * align, dtype
 
-    def indexer_kv_info(self, head_dim: int) -> tuple:
-        """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale
-        PA_ND buffers: last-dim sizes in store-dtype elements plus dtypes.
 
-        The indexer rows follow the generation, not the pool side: ratios 1
-        and 2 share the same packed-fp4 row shape. The V4.1 scale is one uint8
-        e8m0 per 32 values.
-        """
-        if self in (NPUDSV4KVLayout.V41_BF16, NPUDSV4KVLayout.V41_C8):
+class NPUDSV4IndexerLayout(enum.Enum):
+    """The index K and scale formats are independent of the main KV rows."""
+
+    BF16 = "bfloat16"
+    INT8 = "int8"
+    FP4 = "fp4"
+    FP8 = "fp8"
+
+    @classmethod
+    def for_v4(cls, *, is_arch35: bool):
+        return cls.FP8 if is_arch35 else cls.INT8
+
+    @classmethod
+    def for_v41(cls, *, is_arch35: bool, indexer_kv_cache_dtype: str | None):
+        if indexer_kv_cache_dtype is None:
+            return cls.FP4 if is_arch35 else cls.BF16
+        if is_arch35 or indexer_kv_cache_dtype != "int8":
+            raise ValueError(
+                "DeepSeek-V4.1 --indexer-kv-cache-dtype int8 requires Ascend A3."
+            )
+        return cls.INT8
+
+    def row_info(self, head_dim: int) -> tuple[int, int, torch.dtype, torch.dtype]:
+        """Number of K and scale elements, then their storage dtypes."""
+        if self is NPUDSV4IndexerLayout.BF16:
             return head_dim, 0, torch.bfloat16, torch.float32
-        if self in (NPUDSV4KVLayout.V41_SWA_FP8, NPUDSV4KVLayout.V41_CMP_FP4):
-            assert head_dim % 32 == 0, head_dim
-            return head_dim // 2, head_dim // 32, torch.uint8, torch.uint8
-        if self is NPUDSV4KVLayout.V4_FP8:
+        if self is NPUDSV4IndexerLayout.INT8:
+            return head_dim, 1, torch.int8, torch.float16
+        if self is NPUDSV4IndexerLayout.FP8:
             return head_dim, 1, torch.float8_e4m3fn, torch.float32
-        return head_dim, 1, torch.int8, torch.float16
+        assert head_dim % 32 == 0, head_dim
+        return head_dim // 2, head_dim // 32, torch.uint8, torch.uint8
+
+    def row_bytes(self, head_dim: int) -> int:
+        k, scale, k_dtype, scale_dtype = self.row_info(head_dim)
+        return k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
 
 def resolve_v41_kv_layout(

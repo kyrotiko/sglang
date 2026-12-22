@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.dsv4 import (  # noqa: E402
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope  # noqa: E402
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (  # noqa: E402
+    NPUDSV4IndexerLayout,
     NPUDSV4KVLayout,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (  # noqa: E402
@@ -201,8 +202,9 @@ class TestNPUIndexerPool(CustomTestCase):
             layer_num=2,
             device="cpu",
             enable_memory_saver=False,
-            use_fp4_indexer=False,
         )
+        if cls is NPUDeepSeekV4IndexerPool:
+            kwargs["use_fp4_indexer"] = False
         kwargs.update(overrides)
         return cls(**kwargs, kernel_page_size=128)
 
@@ -221,7 +223,7 @@ class TestNPUIndexerPool(CustomTestCase):
         self.assertEqual(pool.index_scale_buffer[0].dtype, torch.float16)
 
     def test_v41_fp4_rows(self):
-        pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=True)
+        pool = self._make(DSV41NPUIndexerPool, layout=NPUDSV4IndexerLayout.FP4)
         # Packed fp4: 128 // 2 data bytes and 128 // 32 e8m0 scales.
         self.assertEqual(pool.index_k_buffer[0][0, 0].nbytes, 64)
         self.assertEqual(pool.index_scale_buffer[0][0, 0].nbytes, 4)
@@ -229,9 +231,35 @@ class TestNPUIndexerPool(CustomTestCase):
         self.assertEqual(pool.index_scale_buffer[0].shape[-1], 4)
         self.assertEqual(pool.index_k_buffer[0].dtype, torch.uint8)
 
+    def test_v41_int8_index_and_scale_share_page_slots(self):
+        pool = self._make(
+            DSV41NPUIndexerPool, layout=NPUDSV4IndexerLayout.INT8, size=256
+        )
+        key = torch.arange(-64, 64, dtype=torch.int8).repeat(4, 1)
+        scale = torch.tensor([0.5, 0.25, 1.5, 2.0], dtype=torch.float16)
+        pool.set_index_k_scale(0, torch.tensor([128, 257, 0, -1]), key, scale)
+        keys, scales = pool.get_index_k(0), pool.get_index_scale(0)
+        self.assertEqual(pool.get_bytes_per_token(), 130)
+        self.assertEqual(keys.dtype, torch.int8)
+        self.assertEqual(scales.dtype, torch.float16)
+        self.assertTrue(torch.equal(keys[1, 0, 0], key[0]))
+        self.assertEqual(scales[2, 1, 0, 0].item(), 0.25)
+        self.assertFalse(keys[0].any())
+        self.assertFalse(scales[0].any())
+        info = pool.indexer_buffer_info()
+        self.assertEqual(info.key.page_bytes + info.scale.page_bytes, 128 * 130)
+        self.assertEqual(
+            [row.shape[-1] for row in pool.contiguous_page_row_buffers()],
+            [16384, 16384, 256, 256],
+        )
+        with self.assertRaises(AssertionError):
+            pool.set_index_k_scale(0, torch.tensor([128]), key[:1], None)
+
     def test_v41_rejects_zero_head_dim(self):
         with self.assertRaises(AssertionError):
-            self._make(DSV41NPUIndexerPool, index_head_dim=0, use_fp4_indexer=True)
+            self._make(
+                DSV41NPUIndexerPool, index_head_dim=0, layout=NPUDSV4IndexerLayout.FP4
+            )
 
     def test_accessors_and_info(self):
         pool = self._make()
@@ -287,7 +315,7 @@ class TestNPUIndexerPool(CustomTestCase):
 
     def test_v41_a3_bf16_write_and_scale_guard(self):
         with patch.object(pool_mod, "is_npu_arch35", return_value=False):
-            pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=False)
+            pool = self._make(DSV41NPUIndexerPool, layout=NPUDSV4IndexerLayout.BF16)
             self.assertEqual(pool.index_k_buffer[0][0, 0].nbytes, 256)
             self.assertEqual(pool.index_scale_buffer[0][0, 0].nbytes, 0)
             # Slot <= 0 stays zeroed (padding page) while slot > 0 receives BF16 rows.
@@ -321,6 +349,7 @@ def _make_pool(**overrides) -> Any:
     pool.num_req_slots = 8
     pool.compression_ratios = []
     pool._npu_window_generation = None
+    pool.indexer_kv_cache_dtype = None
     pool.layer_mapping = {}
     pool.kv_pools = {}
     pool.c4_kv_pool = None
@@ -471,7 +500,7 @@ class TestPoolFactories(CustomTestCase):
             out = self.pool._make_indexer_pool(**self._indexer_kwargs(force_fp4=True))
         self.assertIs(out, fake_pool)
         self.assertTrue(out.index_k_rne)
-        self.assertTrue(ctor.call_args.kwargs["use_fp4_indexer"])
+        self.assertIs(ctor.call_args.kwargs["layout"], NPUDSV4IndexerLayout.FP4)
 
     def _make_kv(self, cls, kv_layout, page_size, global_page_size):
         kwargs = dict(
@@ -1010,7 +1039,7 @@ class TestDSV4PoolHelpers(CustomTestCase):
         buf = torch.zeros((4, 2, 8), dtype=torch.bfloat16)
         pool.index_k_buffer = [buf]
 
-        pool.use_fp4_indexer = False
+        pool.layout = NPUDSV4IndexerLayout.BF16
         rows = pool.contiguous_page_row_buffers()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].dtype, torch.uint8)
@@ -1018,7 +1047,7 @@ class TestDSV4PoolHelpers(CustomTestCase):
         self.assertEqual(rows[0].data_ptr(), buf.data_ptr())
 
         sentinel = [torch.empty((4, 16), dtype=torch.uint8)]
-        pool.use_fp4_indexer = True
+        pool.layout = NPUDSV4IndexerLayout.FP4
         with patch.object(
             NPUDeepSeekV4IndexerPool,
             "contiguous_page_row_buffers",

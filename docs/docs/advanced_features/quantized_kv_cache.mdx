@@ -57,11 +57,18 @@ post-RoPE latent is stored in the C8 row format: 512 INT8 values followed by
 four FP32 per-128 scales at byte offset 512 (528 bytes per layer-token,
 shared by the SWA and C1/C2 pools, instead of 1024 in BF16). The A3 reader
 runs the window and compressed sides as two RoPE0 sparse-attention passes and
-merges their softmax statistics with the attention sink; the indexer K cache
-stays BF16, and a DSpark draft worker keeps BF16 rows (priced separately when
-sizing the target pool). This mode is rejected with other latent widths,
-non-BF16 model dtype, arch35 or non-NPU platforms, and
-`--enable-dsa-cache-layer-split`.
+merges their softmax statistics with the attention sink. A DSpark draft
+keeps BF16 rows and is priced separately when sizing the target pool.
+This mode requires a 512-wide latent and BF16 model dtype. Cache layer
+splitting is unavailable for V4.1.
+
+The A3 V4.1 indexer defaults to BF16 independently of the main KV cache.
+Use `--indexer-kv-cache-dtype int8` to quantize the index queries and keys
+after RoPE. Each cached key has 128 INT8 values and one FP16 scale (130 bytes
+instead of 256). This option requires a CANN 9.2 A3 `sgl-kernel-npu` build
+with `quant_lightning_indexer` candidate modes. For two-level indexing, the
+source produces 2048 candidate blocks of 8 compressed keys each. The same
+indexer option works with BF16 main KV or with `--kv-cache-dtype int8`.
 
 `--kv-cache-dtype int8` is rejected at startup on other platforms, for models
 other than DSA (on A2) and DeepSeek-V4.1 (on A3), and on arch35 NPUs (use

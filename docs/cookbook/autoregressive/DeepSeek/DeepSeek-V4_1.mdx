@@ -199,7 +199,16 @@ Overriding them is the most common cause of a disappointing measurement: it leav
 
 ### Ascend A3 KV cache
 
-On Ascend A3, DeepSeek-V4.1 stores BF16 main KV by default. `--kv-cache-dtype int8` selects the C8 format: 512 INT8 latent values plus four FP32 per-128 scales at byte offset 512 (528 bytes per row, shared by the sliding-window and compressed pools). The A3 attention path reads the window and compressed sides as two sparse-attention passes and merges their softmax statistics with the sink; the indexer K cache stays BF16, and the DSpark draft keeps BF16 rows, whose footprint is reserved separately when sizing the target pool. Validate accuracy and throughput on your workload before relying on it; `--enable-dsa-cache-layer-split` is not supported with this mode.
+On Ascend A3, DeepSeek-V4.1 stores main KV and index keys in BF16 by default. `--kv-cache-dtype int8` stores each sliding-window and compressed KV row as 512 INT8 values and four FP32 scales (528 bytes). The attention reader merges the two sparse passes with the attention sink. DSpark draft KV stays BF16.
+
+To also store index keys as INT8, use both flags below. `--indexer-kv-cache-dtype int8` works independently with BF16 main KV and requires an A3 CANN 9.2 build of `sgl-kernel-npu` with candidate generation and sparse rescoring support.
+
+```bash
+--kv-cache-dtype int8 \
+--indexer-kv-cache-dtype int8
+```
+
+Validate accuracy and throughput on your workload. V4.1 does not support `--enable-dsa-cache-layer-split`.
 
 ### RTX PRO 6000 (SM120)
 

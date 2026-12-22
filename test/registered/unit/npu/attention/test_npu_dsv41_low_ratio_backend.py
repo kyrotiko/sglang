@@ -23,6 +23,7 @@ register_npu_ci(est_time=8, suite="extra-a-test-npu")
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 import sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend as dsv4_backend
+import sglang.srt.hardware_backend.npu.attention.dsv41_int8_indexer as int8_indexer
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
@@ -34,6 +35,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+    NPUDSV4IndexerLayout,
     NPUDSV4KVLayout,
     resolve_v41_kv_layout,
 )
@@ -218,12 +220,21 @@ class TestRowLayout(CustomTestCase):
         # 512 INT8 latent values + four FP32 scales at byte offset 512.
         self.assertEqual(NPUDSV4KVLayout.V41_C8.kv_info(448, 64), (528, torch.int8))
         self.assertEqual(NPUDSV4KVLayout.V41_C8.quant_group, 128)
-        self.assertEqual(
-            NPUDSV4KVLayout.V41_C8.indexer_kv_info(128),
-            NPUDSV4KVLayout.V41_BF16.indexer_kv_info(128),
-        )
         with self.assertRaisesRegex(ValueError, "512-dim latent"):
             NPUDSV4KVLayout.V41_C8.kv_info(384, 64)
+
+    def test_v41_indexer_layout_is_independent_of_main_kv(self):
+        for arch35, dtype, expected in (
+            (False, None, 256),
+            (False, "int8", 130),
+            (True, None, 68),
+        ):
+            layout = NPUDSV4IndexerLayout.for_v41(
+                is_arch35=arch35, indexer_kv_cache_dtype=dtype
+            )
+            self.assertEqual(layout.row_bytes(128), expected)
+        with self.assertRaisesRegex(ValueError, "Ascend A3"):
+            NPUDSV4IndexerLayout.for_v41(is_arch35=True, indexer_kv_cache_dtype="int8")
 
     def test_c8_layout_resolver_and_a5_rejection(self):
         self.assertIs(
@@ -2896,6 +2907,180 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertEqual(metadata.positions_cmp_padding_c1.tolist(), [5, 4])
         self.assertTrue((metadata.dsv41_win_topk_length == 4).all())
         self.assertTrue((metadata.dsv41_cmp_topk_length_c2 == 3).all())
+
+
+class TestA3Int8Indexer(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False)
+        )
+        self.enterContext(
+            patch.object(dsv4_memory_pool, "is_npu_arch35", return_value=False)
+        )
+        self.ops = self.enterContext(patch.object(int8_indexer, "indexer_ops"))
+        self.ops.quant_lightning_indexer = self._score
+        self.ops.quant_lightning_indexer_metadata = self._schedule
+        self.backend = _low_ratio_backend()
+        pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
+        pool.compression_ratios = (1, 1, 2)
+        pool.indexer_kv_cache_dtype = "int8"
+        pool.wait_layer_transfer = MagicMock()
+        pool.layer_mapping = [
+            SimpleNamespace(compress_ratio=r, compress_layer_id=0)
+            for r in pool.compression_ratios
+        ]
+        pool.index_pools = {
+            r: pool._make_indexer_pool(
+                256, 64, torch.bfloat16, 128, 1, "cpu", False, force_fp4=True
+            )
+            for r in (1, 2)
+        }
+        self.backend.token_to_kv_pool = pool
+        self.backend._int8_indexer = int8_indexer.A3Int8Indexer(
+            pool=pool, num_heads=32, head_dim=128, topk=4
+        )
+        self.fm = self.backend.forward_metadata
+        self.fm.actual_seq_lengths_q_pa = torch.tensor([0, 2], dtype=torch.int32)
+        self.fm.actual_seq_lengths_kv = torch.tensor([6], dtype=torch.int32)
+        self.fm.kernel_metadata = {}
+        self.batch = _batch(
+            positions=[4, 5], out_cache_loc=[132, 133], seq_lens=[6], batch_size=1
+        )
+        self.modes = []
+        self.blocks = torch.zeros(2, 1, 2048, dtype=torch.int32)
+
+    def _schedule(self, *args, seqused_k, cmp_residual_k, **kwargs):
+        self.assertEqual(args, (32, 1, 128, 4, 2))
+        self.assertNotIn("block_table", kwargs)
+        if kwargs["cmp_ratio"] == 1:
+            self.assertIsNone(cmp_residual_k)
+            return seqused_k.clone()
+        return torch.cat((seqused_k, cmp_residual_k))
+
+    def _score(self, q, k, w, qs, ks, topk, quant_mode, *, candidate_mode, **kwargs):
+        self.modes.append(candidate_mode)
+        self.assertEqual(
+            (q.dtype, k.dtype, w.dtype), (torch.int8, torch.int8, torch.float16)
+        )
+        self.assertEqual((qs.dtype, ks.dtype), (torch.float16, torch.float16))
+        self.assertEqual((qs.shape, ks.shape), (q.shape[:-1], k.shape[:-1]))
+        self.assertEqual((quant_mode, topk), (2, 4))
+        self.assertEqual((k[1, 0, 0, 0].item(), ks[1, 0, 0].item()), (-4, 0.25))
+        self.assertEqual(
+            (q[0, 0, 0].item(), qs[0, 0].item(), w[0, 0].item()), (8, 0.25, 0.5)
+        )
+        self.assertEqual(kwargs["block_table"].tolist(), [[1]])
+        self.assertEqual(
+            kwargs["metadata"].tolist(), [3, 0] if candidate_mode == 3 else [6]
+        )
+        if candidate_mode == 2:
+            self.assertIs(kwargs["candidate_topk_index"], self.blocks)
+        rows = torch.tensor([[2, 0, -1, 1], [2, -1, 1, 0]], dtype=torch.int32)
+        return rows, None, self.blocks if candidate_mode == 1 else torch.empty(0)
+
+    def test_source_consumer_and_c2_read_stored_int8_keys(self):
+        def quant(x, *, dst_type):
+            return (x * 4).to(dst_type), torch.full(x.shape[:-1], 0.25)
+
+        def rotate(x, *args, **kwargs):
+            x.neg_()
+
+        self.fm.kernel_metadata = self.backend._dsv41_index_kernel_metadata(self.batch)
+        with (
+            patch.object(int8_indexer.quant_ops, "dynamic_quant", quant, create=True),
+            patch.object(dsv4_backend.Dsv4NpuRoPE, "for_freqs") as freqs,
+            patch.object(dsv4_backend.Dsv4NpuRoPE, "apply_rotary_mul_inplace", rotate),
+        ):
+            freqs.return_value.get_cos_sin.return_value = (
+                torch.zeros(2, 64),
+                torch.zeros(2, 64),
+            )
+            for lid, ratio in enumerate((1, 1, 2)):
+                setattr(self.fm, f"c{ratio}_loc", torch.tensor([64, -1]))
+                setattr(
+                    self.fm, f"positions_cmp_padding_c{ratio}", self.batch.positions
+                )
+                setattr(
+                    self.fm,
+                    f"c{ratio}_index_page_table",
+                    torch.tensor([[1]], dtype=torch.int32),
+                )
+                indexer = SimpleNamespace(
+                    owns_k=lid != 1,
+                    is_candidate_source=lid == 0,
+                    uses_candidates=lid == 1,
+                    candidate_block_size=8,
+                    candidate_topk_blocks=2048,
+                    index_head_dim=128,
+                    n_heads=32,
+                    rope_head_dim=64,
+                    k_norm=lambda x: x,
+                    wk=lambda x: x[:, :128].contiguous(),
+                    wq_b=lambda x: (x.clone(), None),
+                    head_weights_raw=lambda x: x,
+                    head_weight_scale=0.5,
+                )
+                layer = SimpleNamespace(
+                    layer_id=lid, compress_ratio=ratio, indexer=indexer, freqs_cis=None
+                )
+                self.backend._low_ratio_index_topk(
+                    layer,
+                    torch.ones(2, 512) if indexer.owns_k else None,
+                    torch.ones(2, 32),
+                    torch.full((2, 32 * 128), -2.0),
+                    self.batch.positions,
+                    self.batch,
+                )
+                expected = [[0, 1, 2, -1], [0, 1, 2, -1]]
+                if ratio == 2:
+                    expected[0] = [0, 1, -1, -1]
+                self.assertEqual(
+                    getattr(self.fm, f"c{ratio}_topk_indices").tolist(), expected
+                )
+        self.assertEqual(self.modes, [1, 2, 3])
+
+    def test_verify_replay_updates_index_schedule_even_with_c8(self):
+        self.batch.forward_mode = ForwardMode.TARGET_VERIFY
+        self.batch.spec_info = SimpleNamespace(draft_token_num=2)
+        self.fm.block_tables = torch.ones((1, 2), dtype=torch.int32)
+        _seed_graph_index_page_tables(self.backend, bs=1, cols=2)
+        with patch.object(dsv4_backend, "_dsv41_a3_ops") as mla:
+            mla.return_value.metadata.return_value = torch.zeros(4, dtype=torch.int32)
+            for c8 in (True, False):
+                self.backend._dsv41_c8 = c8
+                self.fm.kernel_metadata = {}
+                self.fm.actual_seq_lengths_kv.fill_(6)
+                self.backend._init_dsv41_graph_metadata(
+                    self.fm, 1, 2, "cpu", 2, forward_batch=self.batch
+                )
+                table = self.fm.kernel_metadata["c2a_qli_metadata"]
+                self.assertEqual(table.tolist(), [3, 0])
+                self.assertEqual("win_metadata" in self.fm.kernel_metadata, not c8)
+                self.fm.actual_seq_lengths_kv.fill_(9)
+                self.backend._refresh_graph_kernel_metadata(
+                    SimpleNamespace(fm=self.fm, forward_batch=self.batch)
+                )
+                self.assertIs(table, self.fm.kernel_metadata["c2a_qli_metadata"])
+                self.assertEqual(table.tolist(), [4, 1])
+                self.assertEqual(
+                    self.fm.kernel_metadata["c1a_qli_metadata"].tolist(), [9]
+                )
+
+    def test_empty_int8_batch_publishes_no_rows(self):
+        layer = SimpleNamespace(compress_ratio=2, indexer=SimpleNamespace(owns_k=True))
+        self.backend._low_ratio_index_topk(
+            layer, None, None, None, torch.empty(0, dtype=torch.int64), self.batch
+        )
+        self.assertEqual(self.fm.c2_topk_indices.shape, (0, 4))
+        self.assertEqual(self.fm.c2_topk_indices.dtype, torch.int32)
+
+    def test_visible_topk_preserves_large_indices(self):
+        indices = torch.tensor([[2**24 + 1, -1, 2**24, 2**24 + 2]], dtype=torch.int32)
+        result = int8_indexer._visible_topk(
+            indices, torch.tensor([2**24 + 1]), 1, 2**25
+        )
+        self.assertEqual(result.tolist(), [[2**24, 2**24 + 1, -1, -1]])
 
 
 class TestC8GraphMetadata(CustomTestCase):

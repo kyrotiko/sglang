@@ -322,11 +322,12 @@ class Model(msgspec.Struct):
         Optional[str],
         Arg(
             help=(
-                "Quantization recipe for the DSA lightning-indexer KV cache "
+                "Quantization recipe for the DSA or DeepSeek-V4.1 lightning-indexer KV cache "
                 "(Ascend NPU only). None disables the quantized indexer cache "
                 'and keeps the default indexer behavior. "int8" stores the '
                 "indexer keys in INT8 with FP16 scales to speed up the "
-                "lightning indexer."
+                "lightning indexer. DeepSeek-V4.1 requires the A3 INT8 candidate "
+                "operators and selects this independently of --kv-cache-dtype."
             ),
             choices=["int8"],
         ),
