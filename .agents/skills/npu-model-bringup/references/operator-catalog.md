@@ -1,0 +1,75 @@
+# Operator / Kernel Capability Catalog
+
+Read this during S1 CONTRACT and before any S2/S4 kernel work. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
+
+## Output: `<work_root>/<run_id>/OPERATOR_CATALOG.md`
+
+Map every operation implied by `MODEL_CONTRACT.md` to available implementations or to a kernel work order.
+
+### 1. Derive required operations from the contract
+
+Examples: embedding/lm_head, RMSNorm/Gemma norm, RoPE/positional, attention (MLA/GQA/sparse/GDN), sparse indexer/top-k, MoE routing/grouped matmul, activation (e.g. OAI SwiGLU + quant), linear/MoE quantization (W4A8/W8A8/INT8), KV/QK/V quant/cache ops, DSpark/draft/heads, multimodal vision ops.
+
+For each operation record: shape/layout/dtype, quantization semantics/scales, SKU/alignment constraints, whether hot or one-time.
+
+### 2. Query sources (search before implementing)
+
+- **Cloned `cannbot-knowledge`** (search as a repo; record commit):
+  - `knowledge/model/inference/apis/sgl_kernel_npu/` — SGLang NPU op/API cards (layout/dtype/SKU/ABI notes)
+  - `knowledge/ops/{ascendc,pypto,tilelang,triton,catlass,catlass-dsl,cannbotdsl,shared}/` — operator-development references
+  - `knowledge/model/inference/**/sglang*` — kernel integration workflow, quant/attention/MoE/sparse/communication cards
+  - `recipes/`, `evals/*sglang*`
+  - command: `git -C <repos>/cannbot-knowledge grep -n "<op/term>"` (or `git ls-files` + `grep`; containers may lack `rg`)
+- **Cloned `sglang-kb`** (search `wiki/index.md` + `git grep`):
+  - `wiki/算子与编译/`: SGLang 昇腾算子开发与优化, `SGL-Kernel-NPU-仓库入口.md`, `CANNbot-知识库算子索引.md`, `Triton-Ascend-官方文档索引.md`, GPU MoE/kernel notes
+  - `wiki/运行环境/` and `wiki/推理服务/`: NPU supports/params/quant/model support matrix/performance & accuracy evaluation/deployment recipes
+- **Cloned `sgl-kernel-npu`**:
+  - `docs/api/en/operators/**` API contract docs (inputs, layout, dtype, quantization, shape guards)
+  - `python/sgl_kernel_npu/sgl_kernel_npu/operators/**` Python wrappers and dispatch/fallback code
+  - `csrc/**` kernels, `tests/**` contract tests; build system/README
+- **Cloned `sglang`**:
+  - model/layer usages (`python/sglang/srt/models/`, `layers/quantization/`, `hardware_backend/npu/`), attention backends, custom-op registries/`python/sglang/kernels/` (if present)
+  - grep for existing similar ops/quant schemes/attention paths before adding new ones
+- **Running target container** (authoritative for what is actually installed):
+  - installed wheel/package version and files (`import sgl_kernel_npu`; inspect exported names/`__all__`/`inspect.signature`; locate `.so`/compiled libs)
+  - available torch/torch_npu/custom ops (list registries/`torch.ops` namespaces where applicable)
+  - record image ID, installed wheel version, and whether the op is present/loadable in **this** image (source main may be newer than installed wheel)
+- **MindIE-Agent kernel/profiler primitives** (if available):
+  - `mindie profiler inspect-op` / `inspect-op-abi` (ABI/signature inspection), `mindie kernel scaffold/init --motif ... /tile-solve/build/jit/verify/overlay`
+  - `mindie profiler bench` for operator benchmarks; `mindie guide show <topic>` for kernel workflow guides
+- **CANN operator library `ops-transformer`** (cloned; search as a repo):
+  - `attention/`, `moe/`, `mc2/`, `gmm/`, `mhc/`, `ffn/`, `mamba/`, `engram/`, `posembedding/`, `experimental/` — operator implementations (attention/MoE/MC2/MoE-matmul/quantized ops)
+  - `docs/` (zh/en develop/install/debug guides, operator lists, ABI/layout notes), `tests/`, `examples/`
+  - Use the branch matching the target CANN version (e.g. `9.2.0` for CANN 9.2.0); `master` may mismatch the installed CANN — record branch/commit and search with `git -C <repos>/ops-transformer grep -n "<op>"`. Compare with `sgl-kernel-npu`/SGLang wrappers to see whether the op is directly callable or needs a wrapper/kernel adaptation.
+- **Platform operator references** (when available): CANN built-in aclnn/opp, Catlass/PTO/Triton-Ascend references; record exact version/branch and applicability.
+
+### 3. Catalog entry schema
+
+For each required operation:
+
+| Field | Content |
+| --- | --- |
+| Required op | derived from model contract (with layer/shape/dtype/quant semantics) |
+| Candidate implementations | op/API names + source repo/commit + wrapper/doc paths |
+| Runtime availability | present in target image/wheel version? import/dispatch result, ABI match |
+| Constraints | layout (ND/NZ/BNSD…), dtype, alignment, shape bounds, SKU limits, scale/compensation semantics |
+| Verification status | `verified_on_device` / `source_only` / `installed_unverified` / `missing` |
+| Gap / action | use existing / adapt wrapper / rebuild kernel / new kernel order (use MindIE kernel scaffold/build/verify where applicable) |
+| Provenance | file:line or artifact path + confidence |
+
+Also record a short operator/kernel search log: terms searched, repos/commits, commands, and key hits so the next run can reproduce the search.
+
+## Rules
+
+- **Search-first**: exhaust `sgl_kernel_npu`, SGLang existing ops, CANN built-ins and KB operator cards before proposing a new kernel.
+- **Source ≠ installed**: a function in the cloned repo may not exist in the image's installed wheel; verify in the target container and record the version/ABI.
+- **Layout/quant semantics are part of the contract**: e.g. OAI SwiGLU is not generic SwiGLU; INT8 scales/compensation bias/bit-packing cannot be inferred from name alone.
+- If writing a new kernel, create a work order in `OPERATOR_CATALOG.md` and validate with real-shape tests/benchmarks + numerical parity against the contract reference; record build/verify evidence.
+- Never invent an operator API or assume a documented API is compiled/enabled on the target SKU.
+
+## Exit checklist
+
+- [ ] Required operations list derived from `MODEL_CONTRACT.md`
+- [ ] KB, `sgl-kernel-npu`, `sglang`, installed runtime, and MindIE-Agent kernel/profiler sources searched with recorded commands/commits
+- [ ] `OPERATOR_CATALOG.md` filled with candidates, availability, constraints, gaps/actions, provenance
+- [ ] Every `missing`/`unsupported` entry has either a kernel work order or a documented blocker
