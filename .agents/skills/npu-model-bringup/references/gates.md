@@ -9,7 +9,7 @@ Read this before G1–G4, before creating state files, and when a gate fails. Fo
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
 - current client integration status (healthy or CLI fallback declared)
 - target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), `mindie probe` result (or degraded reason + evidence)
-- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, `mindie lease status <target> --json` result (shared mode) or `lease: not_required (exclusive)`; NPU access mode recorded
+- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, `mindie lease status <target> --json` result (shared mode) or `lease: not_required (exclusive|static_only)`; NPU access mode recorded
 - any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
 
 If any E0 check fails, record `stage: blocked` with the exact command, output, and remediation instead of entering S0.
@@ -117,6 +117,8 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - updated_at: <ISO8601>
 - model: <full model name>
 - target: <alias> / container <container> / weight <path>
+- npu_access_mode: <shared|exclusive|static-only>
+- stop_after: <stage or ->
 - gates: G1=pending|pass|fail|blocked, G2=..., G3=..., G4=...
 - current_trial: <trial-id or ->
 - ceiling_ratio_achieved: <r or ->
@@ -142,8 +144,8 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
 - weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
 - probe: <ok|degraded: reason>
-- lease_status: <result | not_required (exclusive) | blocker>
-- npu_access_mode: <shared | exclusive>
+- lease_status: <result | not_required (exclusive|static_only) | blocker>
+- npu_access_mode: <shared | exclusive | static-only>
 - scripts: <path> sha256=<...>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)
 - run_dir: <container-local work_root>/<run_id>

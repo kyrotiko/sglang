@@ -9,7 +9,7 @@ All placeholders (`<alias>`, `<host>`, `<port>`, `<user>`, `<container>`, `<weig
 - [ ] `mindie --version` works (full path is fine if PATH is not refreshed yet)
 - [ ] `mindie doctor --json` reports **OK**; privacy tier recorded; current client integration checked
 - [ ] Target host is registered, `mindie probe <alias> --json` succeeds, and a remote command round-trip works
-- [ ] Target container, mounts (only user-authorized mounts; weights dir read-only by default), weights, repo commit, container-local work root, and NPU state are verified; lease state is verified in `shared` mode or explicitly recorded as `not_required (exclusive)` in `CONTEXT.md`
+- [ ] Target container, mounts (only user-authorized mounts; weights dir read-only by default), weights, repo commit, container-local work root, and NPU state are verified; lease state is verified in `shared` mode or explicitly recorded as `not_required (exclusive|static_only)` in `CONTEXT.md`
 
 If any item cannot be fixed within the current permissions, set `STATE.md` stage=`blocked` with the exact failing command/output and what the user must do; do not proceed to S0.
 
@@ -129,7 +129,7 @@ Record installed version, `mindie doctor` summary, and any remediation in `CONTE
    mindie remote bash --target <alias> --command 'hostname; date; npu-smi info' --json
    ```
 
-   **Probe timeout / degraded handling**: `mindie probe` has an internal deadline (~15s) that `--timeout` does not extend. If it times out (e.g. host `df` blocks on a FUSE mount), retry once after checking `mindie doctor --remote` and a direct remote command; collect read-only diagnostics (`npu-smi info`, `/proc/self/mountinfo`, `mindie doctor --remote --json`). Do not fake probe success. If host reachability, container inspection, and `npu-smi` inventory are verified, record `probe: degraded` with evidence and continue the remaining E0 checks; the E0 final gate still requires lease/HostQueue readiness in `shared` mode only (see E0.3); in `exclusive` mode record `lease: not_required`. If the remote command or device inventory is unavailable, record `blocked`.
+   **Probe timeout / degraded handling**: `mindie probe` has an internal deadline (~15s) that `--timeout` does not extend. If it times out (e.g. host `df` blocks on a FUSE mount), retry once after checking `mindie doctor --remote` and a direct remote command; collect read-only diagnostics (`npu-smi info`, `/proc/self/mountinfo`, `mindie doctor --remote --json`). Do not fake probe success. If host reachability, container inspection, and `npu-smi` inventory are verified, record `probe: degraded` with evidence and continue the remaining E0 checks; the E0 final gate still requires lease/HostQueue readiness in `shared` mode only (see E0.3); in `exclusive`/`static-only` mode record `lease: not_required` with the mode. If the remote command or device inventory is unavailable, record `blocked`.
 
 Record alias → host, user, host key fingerprint, probe result (incl. degraded reasons), and auth method (never secrets) in `CONTEXT.md`.
 
@@ -151,6 +151,7 @@ Record alias → host, user, host key fingerprint, probe result (incl. degraded 
 - Check devices and contention: `npu-smi info`, `mindie probe <alias> --json`. Then follow the intake **NPU access mode** recorded in `CONTEXT.md`:
   - `shared` (default): verify `mindie lease status <alias> --json`. **HostQueue requirement / known legacy issue**: `mindie lease` helpers execute on the target host's `python3`; v0.2.0 helpers fail on Python 3.9 (e.g. `str | None` TypeError) even when the coordinator/container Python is new. If host Python is too old or the lease command fails, record a blocker with exact output/remediation; do not modify host Python without user approval.
   - `exclusive` (user confirms dedicated machine): do not run or require lease/HostQueue checks; record `lease: not_required (user-declared exclusive)` and run NPU jobs directly inside your own declared container via managed background jobs. Still check `npu-smi info` and never touch other containers/processes. Do not preempt other users' jobs.
+  - `static-only` (user-scoped read-only/no-NPU run): do not run or require lease/HostQueue checks and do not load models, start services, or execute NPU compute; record `lease: not_required (static_only: no NPU compute)` and keep occupancy/probe evidence read-only. Do not claim the machine is exclusive.
 - Write a short evidence snapshot (doctor JSON, probe result incl. degradation, container inspect, image labels, verified mounts list, weights stats, repo commit/dirty state, host/container Python versions, lease status or `not_required`, resolved container-local `<work_root>`) into `CONTEXT.md` and `trials/<bootstrap-id>/` if useful.
 
 ## E0.4 Code repositories (default: main)
