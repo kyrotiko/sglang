@@ -135,7 +135,20 @@ Read `references/performance-ceiling.md`; do not enter S5 before the target is l
 
 ### S5 CONVERGE (profile → gap → optimize → re-measure)
 
-**Optimization engine composition**: when MindIE-Agent's `mindie-swarm` skill is available in this client and the user allows invoking it, delegate the optimization loop to `mindie-swarm` after G1–G4 pass and S4 CEILING target lock. Hand over the locked context (target/container, weights, repo commit, ENDSTATE/PERF_CEILING, workload digest, G2–G4 regression contract, `target_ratio`, and this run directory as the shared work dir). Keep this skill as the outer PM: enforce G1–G4 regression, verify artifacts on disk, set the stop target explicitly (`--ceiling-target-ratio <target>`, never accept its default 0.65 when the user set another target), and do not let it bypass E0/S1/S2/S3/S4 or change thresholds. If `mindie-swarm` is unavailable or the user declines, run the built-in loop below.
+**Optimization engine: invoke `/mindie-swarm` directly (preferred when available).** After G1–G4 pass and S4 (or user-accepted provisional ceiling), hand the optimization loop to MindIE-Agent's `mindie-swarm` with the official human-style prompt below, filling fields from `CONTEXT.md`/`PERF_CEILING.md`/`ENDSTATE.md`:
+
+```text
+/mindie-swarm 在 <target> 上用 <N> 张 <platform> 卡优化 <model>，尽量逼近 <N> 卡理论上限：
+- 模型权重：<weights_path>
+- 预装镜像与代码版本（可选，留空由 Agent 自动识别；本机已有镜像会直接复用，不必重新拉镜像）：
+  <image>；<existing container / repo commit / adaptation patches if reusable>
+- 测试场景：<input/output lengths, concurrency, prefix hit rate, dataset/prompt construction>
+- SLO 约束：<primary metric/percentile target(s)>，保证模型精度无明显劣化、无复读或乱码
+- 独立工作目录：<target> 上的 <independent container-local work_dir>
+- 允许并行使用子代理推进，产出完整对比数据、理论上限分析与可复现补丁。
+```
+
+Keep this skill as outer PM: record any MindIE-Agent/mindie-swarm issues or unmet expectations in the run report for feedback, enforce G1–G4 regression and user decisions, verify final artifacts on disk, and keep the user's workload/precision/topology and stop target; do not let it silently change thresholds or lock a different workload. If `mindie-swarm` is unavailable at runtime, read its installed `SKILL.md` (e.g. `/root/.codex/skills/mindie-swarm/SKILL.md` or MindIE-Agent repo `skills/mindie-swarm/SKILL.md`) and follow it, or fall back to the built-in loop below.
 
 1. Capture a short decode/prefill profile in the allocated NPU context (lease or exclusive container); analyze remotely with `mindie profiler analyze --root <path> --auto-step --target <target> --json` (optionally reuse `@llm-torch-profiler-analysis` / `@generate-profile` if useful), keeping reports in the trial and noting NPU divergence. Write `BOTTLENECKS.md` using `T_obs = L_compulsory + Δ_core + Δ_outer`, prefill/decode separately, with shapes/dtypes/callers/percentages and evidence paths.
 2. Pick ONE highest-leverage change (order: L1 config/topology/flags → L2 framework enablers → L3 kernel via `mindie kernel`). State hypothesis, acceptance metric, rollback in `STATE.md`; delegate worker if heavy. Before kernel/API/graph/test changes, consult the relevant sibling skills if useful (`@kernel-organization`, `@sglang-multi-graph-check`, `@write-sglang-test`) and keep evidence in the trial.
