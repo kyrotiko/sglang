@@ -38,20 +38,24 @@ Use only to prove "cannot be faster than X". Vendor peaks are typically unattain
 
 ### L1 — Calibrated achievable silicon ceiling (recommended target) ★
 
-Measure on the same SKU + driver/CANN/image + dtype/layout for the operating shapes:
+This is a **silicon/resource envelope**, not a sum of the current model's kernel timings. Calibrate peak-like resource primitives on the same SKU + driver/CANN/image + dtype/layout:
 
-- effective HBM read/write/copy bandwidth (incl. paged KV access patterns)
-- effective Cube/Vector throughput for relevant dtypes (BF16/FP16/FP8/INT8/W4A8/W8A8 with scale/dequant overhead)
-- effective attention/indexer/top-k/grouped-matmul/SwiGLU-quant ops
-- HCCS/HCCL allreduce/allgather/reduce_scatter/alltoall bandwidth & latency
-- host launch overhead, graph-capture benefit, sustained frequency/power/thermal effects
+- effective HBM read/write/copy bandwidth (large working set > L2; incl. paged KV access patterns)
+- effective Cube/Vector throughput for relevant dtypes (BF16/FP16/FP8/INT8/W4A8/W8A8 with scale/dequant overhead; measure the best achievable path/shape, not an accidental slow kernel)
+- effective attention/indexer/top-k/grouped-matmul/SwiGLU-quant resource rates where a primitive is the meaningful calibration unit
+- HCCS/HCCL allreduce/allgather/reduce_scatter/alltoall bandwidth & latency at target sizes
+- host launch latency floor, sustained frequency/power/thermal effects
 - optional `mindie sim calibrate` / `workflow calibrate-stack` bundle (record hash/tier)
 
-Compose them over the model graph with a best-realizable pipeline model (max of overlapping resources + unavoidable serial phases). This calibrated ceiling is the primary denominator for `r`.
+Compose the **resource bounds** over the model graph with a best-realizable pipeline model (compulsory bytes/FLOPs/comm divided by calibrated effective rates; max of overlapping resources + unavoidable serial latency floor). This calibrated resource ceiling is the primary denominator for `r`. Current implementation-specific operator timings must **not** be summed into L1; see "Separating resource ceiling from current-kernel timing" below.
 
-### L2 — Oracle composition ceiling (best known implementations)
+### L1 vs current-operator timing (avoid circular ceiling)
 
-Compose the strongest available implementations for each sublayer at real target shapes (e.g. `ops-transformer` FIA/indexer, `sgl-kernel-npu` MoE/attention kernels, SGLang existing kernels): serial unavoidable phases summed; parallel compute/comm take a justified overlap bound; include required layout conversion/dequant/sync. The gap between L1 and L2 is remaining kernel-ecosystem headroom; L2 vs observed baseline is optimization opportunity.
+- **L1 resource ceiling** answers: what can this calibrated silicon/precision/topology deliver if the model graph is scheduled/implemented near the measured resource rates? It is independent of the current kernel implementation's inefficiency.
+- **Current-operator composition** answers: how fast do the currently installed kernels execute this model graph at real shapes? Use it only as a diagnostic and as an input to **L2**, never as the L1 stop-gate denominator.
+- **L2 oracle** answers: compose the best-known available implementation per op at real target shapes (e.g. `ops-transformer`, `sgl-kernel-npu`, SGLang kernels, `torch_native` fallbacks), including required conversions/dequant/sync and justified overlap.
+- Typical latency ordering: `T_L0 <= T_L1 <= T_L2 <= T_observed`. L1→L2 headroom is remaining kernel-ecosystem opportunity; L2→observed is existing implementation/configuration opportunity.
+- If an operator rewrite later beats L2, record the new best-known implementation and update L2 (and reassess the calibration if it shows a resource rate above the prior calibrated envelope). If it beats L1, the resource envelope/overlap assumptions were wrong: reopen S4 under the update policy, record evidence and hashes, and re-lock; never silently lower or rewrite the denominator mid-S5.
 
 ## Modeling inputs (from S1/S2/S3)
 
@@ -117,7 +121,7 @@ If reference/ops/calibration/sim are insufficient after attempting the mandatory
 ## Exit checklist
 
 - [ ] Workload/precision/topology/SKU/software snapshot and baseline KPI locked
-- [ ] L0/L1/L2 ceiling estimates (or explicit unavailable/provisional gap) recorded with formulas/inputs
+- [ ] L0/L1/L2 ceiling estimates (or explicit unavailable/provisional gap) recorded with formulas/inputs; L1 composed from calibrated resource envelope (current-operator sum only diagnostic/L2, never L1 denominator)
 - [ ] Mandatory per-family microbench, cold-routing/byte ledger, collective/launch coverage and coverage matrix stored with hashes (or explicit justified gaps)
 - [ ] Low-overhead trace separated from baseline; profiler overhead measured; residuals reconciled against pre-registered tolerance
 - [ ] Power/frequency snapshot recorded; L2 alternatives benchmarked or explicitly marked unavailable
