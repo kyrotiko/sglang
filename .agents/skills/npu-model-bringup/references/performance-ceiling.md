@@ -12,7 +12,7 @@ Lock in `ENDSTATE.md` / `PERF_CEILING.md`:
 metric (decode step / TPOT / TTFT / throughput / goodput)
 + workload digest (prompt/output lens, concurrency, prefix reuse, sampling)
 + precision/quant scheme
-+ topology (TP/DP/EP/PP, colocated vs PD)
++ topology (TP/DP/EP/PP, colocated vs PD; use ALL available NPU devices by default, never silently restrict to TP8/a subset)
 + target SKU/card count + driver/CANN/torch_npu/image versions
 + baseline observed KPI (from S3 G4) + profile path
 + ceiling_low / ceiling_expected / ceiling_high + admission_tier + calibration hashes

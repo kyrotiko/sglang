@@ -9,7 +9,7 @@ Read this before G1–G4, before creating state files, and when a gate fails. Fo
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
 - current client integration status (healthy or CLI fallback declared)
 - target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), `mindie probe` result (or degraded reason + evidence)
-- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, `mindie lease status <target> --json` result (shared mode) or `lease: not_required (exclusive|static_only)`; NPU access mode recorded
+- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, `mindie lease status <target> --json` result (shared mode) or `lease: not_required (exclusive|static_only)`; NPU access mode recorded
 - any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
 
 If any E0 check fails, record `stage: blocked` with the exact command, output, and remediation instead of entering S0.
@@ -143,6 +143,7 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - knowledge_search: <terms + matching card paths recorded in MODEL_CONTRACT/CONTEXT; knowledge_gap if absent>
 - runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
 - weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
+- npu_devices: host=<N> visible=<M> selected_topology=<e.g. TP16 all visible; subset only if user requested>
 - probe: <ok|degraded: reason>
 - lease_status: <result | not_required (exclusive|static_only) | blocker>
 - npu_access_mode: <shared | exclusive | static-only>
