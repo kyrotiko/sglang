@@ -23,6 +23,8 @@ metric (decode step / TPOT / TTFT / throughput / goodput)
 
 ## Three ceiling tiers (report all that apply)
 
+> `L0/L1/L2` here name **performance-ceiling tiers**; they are distinct from the S5 optimization levers `L1 config / L2 enable / L3 kernel`.
+
 ### L0 — Absolute theoretical bound (sanity floor, not the stop gate)
 
 Using vendor nominal peaks with 100% utilization and perfect overlap:
@@ -100,5 +102,5 @@ If reference/ops/calibration/sim are insufficient:
 - [ ] Workload/precision/topology/SKU/software snapshot and baseline KPI locked
 - [ ] L0/L1/L2 ceiling estimates (or explicit unavailable/provisional gap) recorded with formulas/inputs
 - [ ] Microbench/calibration evidence and hashes stored; admission tier recorded
-- [ ] Trace reconciliation done; gap decomposition (`L_compulsory`/`Δ_core`/`Δ_outer`) recorded in `BOTTLENECKS.md`
+- [ ] Trace reconciliation done; residuals recorded in `PERF_CEILING.md`, baseline gap decomposition (`L_compulsory`/`Δ_core`/`Δ_outer`) recorded in `BOTTLENECKS.md`
 - [ ] `PERF_CEILING.md` + `ENDSTATE.md` target/ceiling/`target_ratio` locked before S5 starts
