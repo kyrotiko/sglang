@@ -1,6 +1,6 @@
 # Operator / Kernel Capability Catalog
 
-Read this during S1 CONTRACT and before any S2/S4 kernel work. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
+Read this during S1 CONTRACT and before any S2/S5 kernel work. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
 
 ## Output: `<work_root>/<run_id>/OPERATOR_CATALOG.md`
 

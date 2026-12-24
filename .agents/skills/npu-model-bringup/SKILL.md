@@ -37,6 +37,7 @@ CONTEXT.md        # target/container/image digest/repo commit/weights path/mount
 MODEL_CONTRACT.md # S1: model structure/driving contract + provenance/confidence + gap list
 REFERENCES.md     # S1: reference-output source matrix, golden prompts, tolerances, gaps
 OPERATOR_CATALOG.md # S1/S2: required ops vs available APIs/kernels + constraints + gap/work orders
+PERF_CEILING.md   # S4: capacity/compute/mem/comm bounds, calibrated ceiling, target baseline
 ENDSTATE.md       # locked workload, SLO, G2 thresholds, topology, M_fit, ceiling, target_ratio
 BOTTLENECKS.md    # profile evidence + prefill/decode gap decomposition
 trials/<id>/      # meta.json, serve/{startup.log,server.pid,start.argv}, profiles/, results/
@@ -44,7 +45,7 @@ reports/          # gates.md, final-report.md
 scripts/          # exact scripts used this run
 ```
 
-Read `references/environment-setup.md` before E0, `references/model-contract.md` before S1 CONTRACT, `references/operator-catalog.md` before operator/kernel work (S1/S2/S4), and `references/gates.md` before G1–G4, before creating state files, and when handling a failure.
+Read `references/environment-setup.md` before E0, `references/model-contract.md` before S1 CONTRACT, `references/operator-catalog.md` before operator/kernel work (S1/S2/S5), `references/performance-ceiling.md` before S4 CEILING and S5 optimization, and `references/gates.md` before G1–G4, before creating state files, and when handling a failure.
 
 ## Non-negotiable rules
 
@@ -61,7 +62,7 @@ Read `references/environment-setup.md` before E0, `references/model-contract.md`
 
 ## Stage state machine
 
-`E0 ENVIRONMENT → S0 PREFLIGHT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S4 CONVERGE → S5 DELIVER`
+`E0 ENVIRONMENT → S0 PREFLIGHT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S4 CEILING → S5 CONVERGE → S6 DELIVER`
 Failures self-loop to triage/fix; unrecoverable conditions end `blocked`. Update `STATE.md` on every transition.
 
 ### E0 ENVIRONMENT BOOTSTRAP (mandatory first step)
@@ -115,24 +116,35 @@ Read the model's cookbook page first (`docs/cookbook/...`, per repo rules); use 
    - `exclusive`: start it as a managed background job inside the declared container via MindIE remote background job / `remote_Bash` background (record job/pid/log/port; do not rely on raw `nohup` if subreaper cleanup applies). Wait for readiness log and `/health`/`/health_generate`; check `/server_info`.
 3. Execute G1–G4 per `references/gates.md`; create one `trials/<trial-id>/` per attempt with `meta.json` + raw evidence. Update `reports/gates.md` and `STATE.md`.
 4. Failure loop: stop at the failing gate; collect logs/exit codes; triage with `mindie dbg decode-code/triage/exception/sanitize` + KB error signatures; delegate a focused fix worker; rerun from the earliest failing gate; keep all attempts. Escalate to `blocked` when out of scope/budget.
-5. On G1–G4 pass: record baseline KPI and initial ratio; advance to S4.
+5. On G1–G4 pass: record baseline KPI/profiles; advance to S4 CEILING (do NOT start optimization yet).
 
-### S4 CONVERGE (profile → gap → optimize → re-measure)
+### S4 CEILING (performance ceiling & target baseline, before tuning)
 
-**Optimization engine composition**: when MindIE-Agent's `mindie-swarm` skill is available in this client and the user allows invoking it, delegate the optimization loop to `mindie-swarm` after G1–G4 pass. Hand over the locked context (target/container, weights, repo commit, ENDSTATE, workload digest, G2–G4 regression contract, `target_ratio`, and this run directory as the shared work dir). Keep this skill as the outer PM: enforce G1–G4 regression, verify artifacts on disk, set the stop target explicitly (`--ceiling-target-ratio <target>`, never accept its default 0.65 when the user set another target), and do not let it bypass E0/S1/S2/S3 or change thresholds. If `mindie-swarm` is unavailable or the user declines, run the built-in loop below.
+Read `references/performance-ceiling.md`; do not enter S5 before the target is locked (or an explicit provisional/user target is recorded):
+
+1. **Gather inputs**: `MODEL_CONTRACT.md`, `OPERATOR_CATALOG.md`, baseline G4 KPI/trace/profile, hardware/software snapshot (SKU/die topology, HBM, `npu-smi` board/usages/frequency/power, driver/CANN/torch_npu/image/installed kernels), and any calibration bundle.
+2. **Compute bounds for the target workload/topology** (prefill and decode separately): capacity `M_fit`; L0 theoretical roofline (`FLOPs/peak`, `bytes/peak BW`, `comm/link BW`, latency floor); L1 calibrated achievable ceiling from real-silicon microbenchmarks (HBM BW incl. paged KV, GEMM/quant/attention/indexer/MoE/collective ops at target shapes, host launch/graph effect); L2 oracle composition with best-known kernels; report low/expected/high and assumptions. `mindie sim ceiling` / `workflow calibrate-stack` is one estimator only (record admission tier/hash), never a numerical oracle or an unquestioned ceiling.
+3. **Run lean microbench suite** on target when needed (separate from formal logs): bandwidth, relevant GEMM/grouped-matmul/quant/attention/indexer/MoE/collective ops, launch/graph behavior; store commands/versions/results/hashes.
+4. **Reconcile with baseline trace/profile**: decompose `T_obs = L_compulsory + Δ_core + Δ_outer` per phase/kernel; adjust calibration if model/measurement disagree; record residuals in `BOTTLENECKS.md`.
+5. **Lock target**: write `PERF_CEILING.md` and update `ENDSTATE.md` with metric, workload digest, precision, selected topology, ceiling low/expected/high, `target_ratio` (default 0.8), target KPI/SLO, calibration bundle hash, admission tier and update policy. If ceiling cannot be established, mark `ceiling: provisional/unavailable`, ask the user for an explicit target/SLO or accepted provisional ceiling, record the decision, and never fabricate a number.
+6. Update `CONTEXT.md` / `reports/gates.md` and `STATE.md` stage `S5` (or `blocked`).
+
+### S5 CONVERGE (profile → gap → optimize → re-measure)
+
+**Optimization engine composition**: when MindIE-Agent's `mindie-swarm` skill is available in this client and the user allows invoking it, delegate the optimization loop to `mindie-swarm` after G1–G4 pass and S4 CEILING target lock. Hand over the locked context (target/container, weights, repo commit, ENDSTATE/PERF_CEILING, workload digest, G2–G4 regression contract, `target_ratio`, and this run directory as the shared work dir). Keep this skill as the outer PM: enforce G1–G4 regression, verify artifacts on disk, set the stop target explicitly (`--ceiling-target-ratio <target>`, never accept its default 0.65 when the user set another target), and do not let it bypass E0/S1/S2/S3/S4 or change thresholds. If `mindie-swarm` is unavailable or the user declines, run the built-in loop below.
 
 1. Capture a short decode/prefill profile in the allocated NPU context (lease or exclusive container); analyze remotely with `mindie profiler analyze --root <path> --auto-step --target <target> --json`. Write `BOTTLENECKS.md` using `T_obs = L_compulsory + Δ_core + Δ_outer`, prefill/decode separately, with shapes/dtypes/callers/percentages and evidence paths.
 2. Pick ONE highest-leverage change (order: L1 config/topology/flags → L2 framework enablers → L3 kernel via `mindie kernel`). State hypothesis, acceptance metric, rollback in `STATE.md`; delegate worker if heavy.
 3. Apply single-factor change → run minimal G2/G3 regression + G4 serving probe → measure same workload → log `trials/<id>/meta.json` and experiment ledger (`mindie exp` record/compare/factor-contrast; promote only after serving AB/BA + rollback acceptance). Regressions revert.
 4. Re-profile after material shifts (≥5% step/throughput change or major merge); refresh `BOTTLENECKS.md` priorities.
-5. Compute `r = achieved / ceiling` on the identical workload digest; run stop check:
+5. Compute `r = achieved / ceiling` on the identical workload digest using the S4 locked calibrated ceiling/target (or recorded provisional ceiling); run stop check:
    - `r >= target_ratio` (default 0.8) + gates still pass + critic finds no unresolved high-leverage gap → `mindie exp journal critic --verdict stop_converged --achieved-ceiling-ratio <r> --goal-mode ceiling_ratio --ceiling-target-ratio <target> ...`.
    - explicit budget/time cap or verified hardware wall with counter evidence → `stop_budget`;
    - external blocker → `stop_blocked`; user interrupt → `stop_interrupted`. Never fake `r`.
 
-### S5 DELIVER
+### S6 DELIVER
 
-Stop server & release lease if any (verify no leftover processes/ports/leases/jobs). Write `reports/final-report.md` (config, commit, script SHA256, G1–G4, baseline vs final KPI, r, experiments, remaining gaps). Sync actually-run scripts back to the configured scripts/docs location and verify hashes. Distill reusable findings with `mindie kb distill` (`conditions`, evidence files, root cause/fix; hypothesis vs verified) → `mindie kb lint` → `mindie kb redact` (dry-run first). Return a concise table to the user; do not auto-commit/push.
+Stop server & release lease if any (verify no leftover processes/ports/leases/jobs). Write `reports/final-report.md` (config, commit, script SHA256, G1–G4, baseline vs final KPI, ceiling/target vs achieved r, experiments, remaining gaps). Sync actually-run scripts back to the configured scripts/docs location and verify hashes. Distill reusable findings with `mindie kb distill` (`conditions`, evidence files, root cause/fix; hypothesis vs verified) → `mindie kb lint` → `mindie kb redact` (dry-run first). Return a concise table to the user; do not auto-commit/push.
 
 ## Worker brief contract
 
@@ -153,6 +165,7 @@ Every delegated worker gets: objective, target alias/container, weights path, re
 | NPU/port lease | shared mode: `mindie lease run/status <target>/list/release`; exclusive mode: managed remote background job in own container |
 | Profile / debug | `mindie profiler analyze`, `mindie dbg decode-code/triage/exception/sanitize` |
 | Kernel orders/build/verify | `mindie kernel scaffold/init/build/verify/overlay` |
+| Performance ceiling / target baseline | `references/performance-ceiling.md`; `PERF_CEILING.md` + `ENDSTATE.md`; microbench on target (hardware snapshot, HBM BW, GEMM/quant/attention/MoE/collectives, launch/graph); `mindie sim ceiling` (prior only), `mindie workflow calibrate-stack`, trace reconciliation |
 | Experiment ledger / stop | `mindie exp ...`, `mindie exp journal critic` |
 | KB distill / governance | `mindie kb distill/lint/redact` |
 

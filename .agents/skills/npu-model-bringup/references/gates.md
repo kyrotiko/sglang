@@ -22,6 +22,10 @@ If any E0 check fails, record `stage: blocked` with the exact command, output, a
 
 `OPERATOR_CATALOG.md` must map required model ops to candidate APIs/kernels with layout/dtype/quant constraints, target-image availability (source ≠ installed), verification status, and gap/kernel work orders; record the search log (paths/commits/commands). See `references/operator-catalog.md`.
 
+## S4 ceiling evidence (before optimization)
+
+`PERF_CEILING.md` + `ENDSTATE.md` must lock: metric, workload digest, precision/quant, target topology, baseline G4 KPI/profile path, hardware/software snapshot, capacity/compute/memory/communication/latency bounds (L0/L1/L2 or explicit provisional/unavailable gap), calibrated microbench evidence + hashes + admission tier, trace reconciliation residuals (`L_compulsory`/`Δ_core`/`Δ_outer`), `target_ratio`, target KPI/SLO, and update policy. No S5 optimization should start without this lock (or an explicit user-recorded provisional target). See `references/performance-ceiling.md`.
+
 ## Evidence rules
 
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
@@ -108,7 +112,7 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 ```markdown
 # Bring-up state
 - run_id: <run_id>
-- stage: E0|S0|S1|S2|S3|S4|S5|blocked
+- stage: E0|S0|S1|S2|S3|S4|S5|S6|blocked
 - status: in_progress|waiting_user|blocked|done
 - updated_at: <ISO8601>
 - model: <full model name>
