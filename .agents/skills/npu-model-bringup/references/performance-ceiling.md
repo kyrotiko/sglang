@@ -21,6 +21,18 @@ metric (decode step / TPOT / TTFT / throughput / goodput)
 
 `r = achieved / ceiling` must use the same workload digest and the same calibrated ceiling definition.
 
+## S4 time box & anti-overengineering (default)
+
+S4 is a **bounded measurement stage**, not a profiling research project:
+
+- **Default budget**: soft target **30 min**, hard cap **45 min** wall-clock from S4 start to `calibrated_l1` or `provisional` (unless the user explicitly grants more). Record `s4_started_at`, `s4_budget_min`, and elapsed time in `STATE.md`; checkpoint at 15/30/45 min.
+- **Suggested allocation**: inputs/L0/L1 model ≤10 min; consolidated lean microbench ≤10 min runtime; trace/counter check ≤10 min; analysis + `PERF_CEILING.md`/`ENDSTATE.md` ≤10 min.
+- **Reuse, don't repeat**: reuse S3 baseline KPI/profile, `MODEL_CONTRACT.md`, `OPERATOR_CATALOG.md`, and existing artifacts; do not re-run the 16-rank baseline unless the prior measurement is invalid.
+- **Consolidated microbench**: one harness script covering mandatory families with representative/dominant shapes and quant ABIs; one full run plus at most **one** fix-and-rerun; no exhaustive per-layer × per-rank × per-shape Cartesian product; rank symmetry/spot checks suffice.
+- **Trace/counter check**: at most **2** trace/profile attempts using standard SGLang/NPU profiler/msprof or existing event/counter paths. **Do not hand-write native ACL/msprof C-API probes or custom profiler instrumentation** unless the user explicitly asks. Capture a minimal window (representative rank(s) + all-rank counters/summaries); perturbation is recorded, not chased to an arbitrary threshold. If standard profiling is too invasive, keep it qualitative and use unprofiled baseline + resource envelope + counters.
+- **Disk guard**: before profiling check free disk ≥ `max(15 GiB, 2× expected output)`; otherwise skip/trim the trace and record the gap. Export compact summaries first, keep evidence hashes, compress/remove temporary raw traces after verification.
+- **Early finalize**: stop and write `provisional` (with exact gaps) when budget is reached, coverage is still incomplete after one fix round, profiling perturbation/storage is unsuitable after one retry, or residual exceeds the pre-registered tolerance after one reconciliation pass. Do not reload the 16-rank model repeatedly just to refine a trace. Both `calibrated_l1` and honest `provisional` are valid S4 endings; continuing past the cap requires explicit user approval recorded in `STATE.md`.
+
 ## Three ceiling tiers (report all that apply)
 
 > `L0/L1/L2` here name **performance-ceiling tiers**; they are distinct from the S5 optimization levers `L1 config / L2 enable / L3 kernel`.
@@ -95,7 +107,7 @@ T_step >= max(T_comp, T_mem, T_comm) + T_serial_unavoidable
 
 ## Completing a lockable L1 (mandatory coverage)
 
-The agent owns measurement, harness fixes, and analysis, but **do not chase perfect evidence indefinitely**. Use a bounded budget (default: at most 3 failed attempts per evidence item, and keep S4 measurement/instrumentation within a practical time and disk budget; stop profiling before free disk drops below a safe margin, e.g. 10 GiB + expected output). When a budget/perturbation/storage limit is reached, record the gap and mark `provisional` rather than looping on custom instrumentation.
+The agent owns measurement, harness fixes, and analysis, but **do not chase perfect evidence indefinitely**. Follow the S4 time box above (default soft 30 min / hard 45 min; at most one fix-and-rerun per evidence item; no custom native profiler instrumentation; disk guard 15 GiB + expected output). When the budget/perturbation/storage limit is reached, record the gap and mark `provisional` rather than looping.
 
 A **lockable L1** (e.g. `admission_tier: calibrated_l1`) requires all of the following; otherwise report `ceiling: provisional` and keep `L1_full_expected=null` rather than inventing a denominator:
 
