@@ -69,6 +69,33 @@ Compose the **resource bounds** over the model graph with a best-realizable pipe
 - Typical latency ordering: `T_L0 <= T_L1 <= T_L2 <= T_observed`. L1→L2 headroom is remaining kernel-ecosystem opportunity; L2→observed is existing implementation/configuration opportunity.
 - If an operator rewrite later beats L2, record the new best-known implementation and update L2 (and reassess the calibration if it shows a resource rate above the prior calibrated envelope). If it beats L1, the resource envelope/overlap assumptions were wrong: reopen S4 under the update policy, record evidence and hashes, and re-lock; never silently lower or rewrite the denominator mid-S5.
 
+## Analytical method for a numeric L1 (roofline + communication + host)
+
+Use the established roofline methodology (extended for distributed LLM inference and host overhead); S4 only **evaluates the ceiling and produces the optimization target**, it does not optimize.
+
+1. **Build the demand table from the model contract** (prefill and decode separately):
+   - **Compute (FLOPs)**: active weights/experts only, actual precision/quant format (e.g. W4A8 uses INT8 activation compute), attention/indexer terms, per-layer × count.
+   - **Mandatory memory traffic (bytes)**: active weights read once per step (per real routing distribution/active-expert histogram), KV/state read+write, activation/intermediate/workspace traffic; account for fusion (fused/unfused bounds) and cache reuse honestly.
+   - **Communication (bytes + count + dependency)**: TP allreduce/allgather/reduce_scatter, EP alltoall/dispatch/combine, barriers/synchronization at target message sizes; include the real per-forward counts (e.g. from trace/counters) and data-dependency barriers. Communication-aware roofline bounds can be much tighter than compute/memory alone.
+   - **Host/launch floor**: kernel/API launch count and per-call overhead, MoE extra dispatches, synchronization; for small-batch decode eager execution this can be a first-order bound.
+2. **Calibrate attainable roofs empirically, not from spec peaks**:
+   - HBM: STREAM/BabelStream-like copy/triad/read/write microbench with working set > L2; take sustained plateau and record % of nominal peak.
+   - Compute: best attainable GEMM/grouped-matmul/quant rate for relevant dtype/ABI at peak-friendly shapes, plus actual shape efficiency if small-M latency matters.
+   - Communication: measured HCCL latency and bandwidth at target sizes; include barrier/serialization cost.
+   - Host: measured launch/API/sync floor per kernel/collective; graph-replay floor if graph is in scope.
+   - Record sustained power/frequency; use measured clocks under load.
+3. **Compose the bound** (report low/expected/high, not one magic point):
+   - Roofline: `T_phase >= max(T_compute, T_memory, T_comm, T_host_launch) + T_serial_unavoidable`.
+   - Compute `T_comp = FLOPs / effective_compute_rate`, `T_mem = compulsory_bytes / effective_HBM_rate`, `T_comm` from volume/latency and dependency barriers, `T_host` from unavoidable launches; add dependency/critical-path serial phases that cannot overlap (including MoE dispatch/combine barriers, collectives, launch gaps).
+   - Report both **optimistic graph-level overlap** (lower bound on latency / upper bound on throughput) and **realistic dependency-aware expected** (primary target); conservative high bound uses pessimistic/no cross-stage overlap and measured lower percentiles. State assumptions and uncertainty.
+   - L0 uses nominal spec peaks as sanity only. L1 uses calibrated attainable roofs. Current-operator sum is diagnostic/L2 only, never L1.
+4. **Sanity check against observed baseline (optional, non-blocking)**:
+   - Compare `T_observed` with L1 bounds. If observed is faster than the modeled ceiling, fix the model/calibration. If observed is slower, the gap is optimization headroom for S5; trace/profile is optional diagnostic evidence, not a gate on producing the ceiling. Do not chase trace perturbation thresholds or optimize in S4.
+5. **Always produce a numeric ceiling and optimization target**:
+   - Write `L1` numeric `low/expected/high` in both latency (e.g. TPOT/TTFT ms) and throughput/token-rate for the locked metric workload in `PERF_CEILING.md`/`ENDSTATE.md`.
+   - If mandatory coverage is incomplete, still compute the best numeric **provisional** L1 range from available measured roofs + documented assumptions/uncertainty and mark `admission_tier: provisional` with gaps; do not leave the ceiling `null` just because a trace or full oracle is missing. Only use `unavailable` when even a provisional demand/roof calculation is impossible, and record why.
+   - With default `target_ratio=0.8`, lock a numeric optimization target: for throughput metric `target = target_ratio × L1_expected_throughput`; for latency metric `target_latency = L1_expected_latency / target_ratio` (state which convention). Ask the user only for an explicit KPI/SLO override; otherwise default 0.8× L1 expected is the optimization target for S5. S4 does not start optimization.
+
 ## Modeling inputs (from S1/S2/S3)
 
 - `MODEL_CONTRACT.md`: layer types/count, hidden/heads/head_dim, MoE experts/top-k/shared experts, sparse attention/indexer, KV/state layout, mixed quant layout (per-layer W4/W8/QK/V schemes, scales/compensation), DSpark/draft, multimodal if in scope
@@ -109,16 +136,16 @@ T_step >= max(T_comp, T_mem, T_comm) + T_serial_unavoidable
 
 The agent owns measurement, harness fixes, and analysis, but **do not chase perfect evidence indefinitely**. Follow the lean S4 workflow above: one consolidated microbench pass and one fix-rerun per affected case, standard profiler only (no custom native profiler), and disk guard (`15 GiB + expected output`). When evidence cannot be completed practically or storage is at risk, record the gap and mark `provisional` rather than looping.
 
-A **lockable L1** (e.g. `admission_tier: calibrated_l1`) requires all of the following; otherwise report `ceiling: provisional` and keep `L1_full_expected=null` rather than inventing a denominator:
+A **lockable L1** (e.g. `admission_tier: calibrated_l1`) requires all of the following; if coverage is incomplete, still compute and record a numeric **provisional** L1 range + numerically locked provisional optimization target under the analytical method above, with gaps/uncertainty, instead of leaving `L1`/target `null`:
 
 1. **Topology/workload locked**: use all available NPU devices by default (unless the user explicitly restricts the count), with workload digest, metric, precision/quant, and hardware/software snapshot recorded.
 2. **Representative per-family microbenchmark coverage**: run real target shapes/dtypes/layouts/quant ABIs on the target container for every mandatory family used by the model path: dense projections/router/lm_head, routed W4/W8 grouped matmul, dense/shared FFN, sparse attention prefill/decode, indexer score/top-k, paged-KV read/write, norm/RoPE/residual, OAI activation, host launch/sync, and actual TP/EP collectives at real message sizes. Cover dominant shapes/layers and representative rank variants (rank symmetry/spot checks are enough; no need for an exhaustive per-layer × per-rank Cartesian product); no universal-GEMM-only substitution. If an op family is genuinely inapplicable, record why and its byte/compute model instead of silently omitting it.
 3. **Cold-footprint and routing accounting**: record actual expert routing histogram/active-expert distribution, padding/capacity factor, per-layer byte ledger (active weights + KV/state + activations + workspace), and measured cache/L2 behavior (HBM bandwidth with working set > L2). Do this in a lightweight separate trial, not under full profiler overhead.
 4. **Communication accounting**: measure HCCL actual latency and bandwidth for TP/EP collectives at target sizes; record the real count of allreduce/allgather/etc. from trace/counters and reconcile with the model. Do not use an isolated peak or instantaneous counter as application bandwidth.
-5. **Trace reconciliation and residual closure**: use a separate measurement-only trial when feasible; measure and record profiler overhead, and never use a profiler-inflated step as the baseline denominator. A trace with high perturbation (> tolerance) remains useful as qualitative/diagnostic evidence but is not a baseline or a mandatory blocker; unprofiled baseline + resource envelope + counters/event sampling can carry the quantitative closure. Pre-register a residual tolerance appropriate to the model/measurement uncertainty before looking at results (default `|residual| <= 15%` of unprofiled step for complex MoE/eager paths, or a justified tighter/wider value), and reconcile `T_obs = L_compulsory + Δ_core + Δ_outer`. If residual exceeds tolerance, fix the highest-impact missing coverage/assumptions once and recompute; if still unexplained, mark `provisional` with the residual and uncertainty range instead of looping indefinitely.
+5. **Optional trace/counter sanity check (non-blocking)**: compare the modeled L1 bounds with unprofiled baseline. If observed is faster than the modeled ceiling, fix the model/calibration; if slower, the gap is S5 optimization headroom. Use a separate measurement-only standard trace/msprof trial only if useful (record perturbation; high-perturbation trace is qualitative only). Trace/counters are evidence for the sanity check and bottleneck notes, **not a prerequisite for producing the numeric L1/target**; do not chase perturbation thresholds or fit every millisecond.
 6. **Power/frequency/thermal**: record a sustained-load power/frequency snapshot (`npu-smi`/telemetry) so nominal peaks are not mistaken for sustained silicon behavior.
 7. **L2 oracle (best known implementations)**: benchmark alternative existing implementations for each major family at the same target shapes and compose the best-known schedule; if no alternatives/unavailable, explicitly record `L2: unavailable` with evidence. L2 is useful for headroom assessment but must not be fabricated; L1 is the primary stop denominator.
-8. **Lock only when complete**: update `PERF_CEILING.md` and `ENDSTATE.md` with ceiling low/expected/high, calibration bundle/hash, coverage matrix, residual, admission tier, `target_ratio`, and target KPI/SLO (or explicit user provisional decision). If no explicit target/SLO is supplied, keep `target_kpi_slo=null` and ask the user at lock time; never infer a target from observed throughput.
+8. **Lock numeric ceiling + optimization target**: update `PERF_CEILING.md` and `ENDSTATE.md` with numeric L1 low/expected/high (latency + throughput), calibration bundle/hash, coverage matrix, uncertainty/residual, admission tier (`calibrated_l1` or `provisional`), `target_ratio`, and the numeric S5 optimization target (default `0.8 × L1_expected_throughput`, or `L1_expected_latency / 0.8` for latency metric). If no explicit user KPI/SLO overrides it, lock this default numeric target and mark `target_kpi_slo=null`/provisional as applicable; never infer a target from observed throughput, and never start optimization in S4.
 
 **Permission to stop / provisional path:** missing microbench coverage, layout/ABI harness failures, or trace perturbation limits are worth one focused fix round, but not unlimited retries. `provisional` is a valid, honest S4 outcome when mandatory coverage is incomplete, profiling is too invasive/storage is at risk, or residual remains unexplained after one reconciliation pass; record exact evidence, attempted fixes, uncertainty range, and the missing items. Do not build custom profiler instrumentation just to satisfy a perturbation threshold.
 
@@ -133,10 +160,20 @@ If reference/ops/calibration/sim are insufficient after attempting the mandatory
 ## Exit checklist
 
 - [ ] Workload/precision/topology/SKU/software snapshot and baseline KPI locked
-- [ ] L0/L1/L2 ceiling estimates (or explicit unavailable/provisional gap) recorded with formulas/inputs; L1 composed from calibrated resource envelope (current-operator sum only diagnostic/L2, never L1 denominator)
+- [ ] L0/L1/L2 ceiling estimates recorded with formulas/inputs; **numeric L1 low/expected/high (latency + throughput) always present (calibrated or provisional; unavailable only with explicit reason)**; L1 composed from calibrated resource envelope (current-operator sum only diagnostic/L2, never L1 denominator)
+- [ ] Numeric S5 optimization target locked from L1 and `target_ratio` (default 0.8× L1 expected; provisional label if applicable); no optimization executed in S4
 - [ ] Mandatory per-family microbench, cold-routing/byte ledger, collective/launch coverage and coverage matrix stored with hashes (or explicit justified gaps)
-- [ ] Trace separated from baseline; profiler overhead/perturbation measured; residuals reconciled against pre-registered tolerance (or explicitly recorded as provisional gap after bounded attempts)
+- [ ] Optional trace/counter sanity check done where practical; profiler overhead/perturbation recorded; residual/headroom vs L1 noted (not blocking ceiling/target if profiling is impractical)
 - [ ] Power/frequency snapshot recorded; L2 alternatives benchmarked or explicitly marked unavailable
 - [ ] Microbench/calibration evidence and hashes stored; admission tier recorded
-- [ ] Trace reconciliation done; residuals recorded in `PERF_CEILING.md`, baseline gap decomposition (`L_compulsory`/`Δ_core`/`Δ_outer`) recorded in `BOTTLENECKS.md`
+- [ ] L1 vs observed baseline comparison recorded in `PERF_CEILING.md`/`BOTTLENECKS.md`; S4 ends with numeric ceiling + S5 target, not optimization
 - [ ] `PERF_CEILING.md` + `ENDSTATE.md` target/ceiling/`target_ratio` locked before S5 starts (or user-recorded provisional decision)
+
+## Methodology references
+
+- Roofline model (operations/byte, compute roof vs bandwidth roof, ridge point): Williams, Waterman & Patterson, CACM 2009 / UCB EECS-2008-134.
+- Layer-wise LLM roofline + prefill/decode memory/compute analysis: `hahnyuan/LLM-Viewer` and Yuan et al., "LLM Inference Unveiled: Survey and Roofline Model Insights" (arXiv:2402.16363).
+- Whole-graph fused/unfused SOL equations and overlap caveats: NVlabs/SOLAR `docs/SOL_GUIDE.md`.
+- Communication-aware roofline for distributed LLM/MoE (joint compute/memory/network, barriers, routing): "A Roofline Analysis of Communication in Distributed LLM Inference" (arXiv:2612.26201).
+- Host/orchestration overhead decomposition for dense/MoE inference: "TaxBreak: Unmasking the Hidden Costs of LLM Inference Through Overhead Decomposition" (arXiv:2603.12465).
+- Empirical attainable-bandwidth roofline practice (STREAM/BabelStream working set > cache, % of nominal peak, sustained clocks): NERSC Roofline docs and NVIDIA Nsight Compute/Systems analysis guidance.
