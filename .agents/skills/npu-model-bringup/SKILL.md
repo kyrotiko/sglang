@@ -34,6 +34,7 @@ Create `<work_root>/<run_id>/` **inside the declared target container** (resolve
 ```
 STATE.md          # PM-only: stage, gate status, r, next action, blockers, waivers
 CONTEXT.md        # target/container/image digest/repo commit/weights path/mounts/work_root/script sha/KB refs
+KNOWLEDGE_LOG.md  # knowledge retrieval audit: queries/conditions/refs/hits/misses + knowledge_gap entries for knowledge engineering
 MODEL_CONTRACT.md # S1: model structure/driving contract + provenance/confidence + gap list
 REFERENCES.md     # S1: reference-output source matrix, golden prompts, tolerances, gaps
 OPERATOR_CATALOG.md # S1/S2: required ops vs available APIs/kernels + constraints + gap/work orders
@@ -60,6 +61,7 @@ Read `references/environment-setup.md` before E0, `references/model-contract.md`
 5. **Check target before acting**: verify hostname/IP/timezone, container, image ID, mounts, repo commit/clean tree, NPU occupancy; do not assume prior session state.
 6. **No invented flags**: use `--help` / `--schema` for unfamiliar commands. Prefer `--json` on every `mindie` call.
 7. **Ask the user only for**: missing required inputs, threshold waivers, destructive/out-of-scope permissions, budget stop choices. Otherwise proceed autonomously.
+8. **Knowledge retrieval is auditable**: actively query both MindIE KB (`kb_query`/`kb_explain` or CLI fallback) and the cloned knowledge repositories (`cannbot-knowledge`, `sglang-kb`, operator repos) during E0/S0/S1 and on failures; record every actual query, conditions, pinned ref, hit/miss, searched path/commit, and applicability verdict in `KNOWLEDGE_LOG.md`. Never claim a source was searched without command/path/commit evidence. When no relevant answer is found (or only adjacent/generic cards with `ready_to_apply=false` / missing conditions), record an explicit `knowledge_gap` entry in `KNOWLEDGE_LOG.md` describing the model/precision/platform/issue and missing knowledge for the knowledge-engineering team; do not silently skip.
 
 ## Stage state machine
 
@@ -87,7 +89,7 @@ Read `references/environment-setup.md` and execute all checks before S0:
 4. Knowledge: MCP `kb_query` (framework=sglang first, then adjacent feed as reference) and `kb_explain` one pinned ref at a time; if MCP tools are not loaded in this session use CLI fallback (`mindie kb query '<query>' --conditions '{"framework":"sglang"}' --intent apply --json`, then `mindie kb explain '<pinned-ref>' --conditions ... --json`). **Also search both cloned knowledge-base repositories** (searchable git repos, not single files):
    - `<work_root>/repos/cannbot-knowledge`: `git grep`/`rg`/`grep` over `knowledge/model/inference/**/sglang*`, `concepts/**`, `guides/{integration,deployment,models,testing,optimization}/sglang_ascend/`, `optimizations/**/sglang_ascend/`, `apis/sgl_kernel_npu/`, `knowledge/ops/**`, `evals/*sglang*`
    - `<work_root>/repos/sglang-kb`: start from `wiki/index.md` and `SCHEMA.md`, then search `wiki/运行环境/`, `wiki/推理服务/`, `wiki/算子与编译/` (model support matrix, deployment recipes, NPU params/quant/FAQ/operator development, KB `CANNbot-知识库算子索引.md` / `SGL-Kernel-NPU-仓库入口.md` / `Triton-Ascend-官方文档索引.md`) with `git grep`/`grep`; page links use `[[wiki/...]]`
-   Read matching pages/cards/prerequisites and record file paths + checked-out commit in `CONTEXT.md`/`MODEL_CONTRACT.md`. Record refs+conditions in `CONTEXT.md`.
+   Read matching pages/cards/prerequisites and record file paths + checked-out commit in `CONTEXT.md`/`MODEL_CONTRACT.md`. Record refs+conditions in `CONTEXT.md`. **Record every query/ref/hit/miss and any `knowledge_gap` (no exact model/quant/platform match, only adjacent/generic card, `ready_to_apply=false`, missing conditions, stale pinned revision) in `KNOWLEDGE_LOG.md`** for knowledge-engineering follow-up.
 5. Write `ENDSTATE.md`: workload descriptor/digest, SLO, G2 thresholds/draft reference plan (finalize/lock before any G2 run in S1 CONTRACT if reference source was unknown here), `target_ratio` (default 0.8), `M_fit`, physical ceiling, candidate topology **using all available NPU devices unless the user explicitly restricts the count**. Set `STATE.md` stage `S1` or `blocked` with exact blocker.
 
 ### S1 CONTRACT (model structure, driving contract, reference outputs)
@@ -98,12 +100,12 @@ Read `references/model-contract.md` and execute before writing adaptation code:
 2. **Cross-check reference implementations**: SGLang model/backend/quant/spec code and cookbook/cli configs, `sgl-kernel-npu` APIs, and the cloned knowledge repositories — **actively search their codebases**:
    - `cannbot-knowledge`: `git grep`/`rg`/`grep` over `knowledge/model/inference/**/sglang*`, `concepts/**`, `guides/{integration,deployment,models,testing,optimization}/sglang_ascend/`, `optimizations/**/sglang_ascend/`, `apis/sgl_kernel_npu/`, `knowledge/ops/**`, `evals/*sglang*`, `recipes/`
    - `sglang-kb`: search `wiki/index.md`, `wiki/运行环境/`, `wiki/推理服务/`, `wiki/算子与编译/`, `SCHEMA.md`, `taxonomy.yaml` (model support matrix, deployment recipes, NPU quant/params/FAQ/operator development, SGL-Kernel-NPU/CANNbot/Triton-Ascend indexes)
-   Read relevant pages/cards and record paths + checked-out commit; when available/approved also check HF/official/vLLM-Ascend/MindIE sources; record conflicts.
+   Read relevant pages/cards and record paths + checked-out commit; when available/approved also check HF/official/vLLM-Ascend/MindIE sources; record conflicts. Record every query/ref/hit/miss and `knowledge_gap` in `KNOWLEDGE_LOG.md` (exact model/quant/platform missing, only adjacent cards, `ready_to_apply=false`, stale source snapshots, etc.).
 3. **Runtime introspection if needed**: meta-device config/module tree, tokenizer/chat-template render with exact token ids, safetensors header dump; keep probes read-only and contained.
 4. **Build operator/kernel capability catalog** (`references/operator-catalog.md`): derive required ops from the contract; search cloned `cannbot-knowledge` (`apis/sgl_kernel_npu/`, `knowledge/ops/**`, sglang kernel guides), `sgl-kernel-npu` docs/python/csrc/tests, `sglang` usages/ops, **installed runtime in the target container** (source ≠ installed), and MindIE-Agent `kernel`/`profiler inspect-op*` primitives; write `OPERATOR_CATALOG.md` with candidates, layout/dtype/quant constraints, availability, gaps and kernel work orders before writing new kernels.
 5. Write `MODEL_CONTRACT.md`: module graph, attention/KV/state, MoE, weights/quant layout, prompt/tokenizer protocol, serving/parallel/graph/spec contract, unknowns, and an adaptation gap list; every key field has source + confidence (`authoritative`/`reference-code`/`inferred`/`unverified`).
 6. Write `REFERENCES.md`: multi-source reference-output matrix (HF/vLLM-Ascend/MindIE/SGLang other platform/evals/slice reference; **CPU sim is performance-only, never a numerical oracle**), fixed deterministic prompts, expected evidence (logits/logprobs/text/accuracy), tokenizer/template hashes, precision baseline and G2/G3 tolerances; finalize/lock thresholds in `ENDSTATE.md`. If no independent numerical reference exists, mark `G2 unverifiable` and record the gap; this does **not** block S2 adaptation — resolve it by finding a reference or recording explicit user acceptance before executing G2; never fake reference or pass.
-7. Update `CONTEXT.md` / `reports/gates.md` and set `STATE.md` stage `S2` (or `blocked` with blockers/unknowns; a missing G2 reference alone is not a blocker for S2).
+7. Update `CONTEXT.md` / `reports/gates.md` / `KNOWLEDGE_LOG.md` and set `STATE.md` stage `S2` (or `blocked` with blockers/unknowns; a missing G2 reference alone is not a blocker for S2).
 
 ### S2 ADAPT (model adaptation, CPU-first)
 

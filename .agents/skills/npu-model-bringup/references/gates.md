@@ -18,6 +18,8 @@ If any E0 check fails, record `stage: blocked` with the exact command, output, a
 
 `MODEL_CONTRACT.md` must contain model identity/hashes, module graph, attention/KV/state, MoE, weights/quant layout, prompt/tokenizer protocol, serving/driving contract, unknowns, and an adaptation gap list — each key field with `source` and `confidence` (`authoritative` / `reference-code` / `inferred` / `unverified`). Record knowledge-search evidence for both cloned KB repos (`cannbot-knowledge` and `sglang-kb`: searched paths/terms, commit, `knowledge_gap` if absent).
 
+`KNOWLEDGE_LOG.md` must record every actual KB query/explain and KB-repo search: tool/command, conditions, pinned refs, searched paths/commits, hit/miss or `ready_to_apply`/missing-conditions verdicts, and explicit `knowledge_gap` entries for the knowledge-engineering team (missing exact model/quant/platform recipe, only adjacent/generic cards, stale pins, no independent golden, etc.). Missing coverage must be recorded, not silently treated as success or omitted.
+
 `REFERENCES.md` must list independent reference-output sources (HF/vLLM-Ascend/MindIE/other-platform SGLang/evals/slice reference; CPU sim is performance-only), fixed golden prompts + token ids, expected evidence (logits/logprobs/text/accuracy), tokenizer/template hashes, precision baseline, and G2/G3 tolerances; if no independent numerical reference exists, mark `G2 unverifiable` and record the gap/decision instead of faking a pass — this does not block S2 ADAPT; resolve it before executing or accepting G2 (provide an independent reference or record explicit user acceptance of `G2 unverifiable`). Lock thresholds in `ENDSTATE.md` before running G2. See `references/model-contract.md`.
 
 `OPERATOR_CATALOG.md` must map required model ops to candidate APIs/kernels with layout/dtype/quant constraints, target-image availability (source ≠ installed), verification status, and gap/kernel work orders; record the search log (paths/commits/commands). See `references/operator-catalog.md`.
@@ -140,6 +142,7 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - sglang_kb_repo: <path> commit=<sha> (pengpengR/sglang-kb, default ref main)
 - ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
 - operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
+- knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
 - knowledge_search: <terms + matching card paths recorded in MODEL_CONTRACT/CONTEXT; knowledge_gap if absent>
 - runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
 - weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
