@@ -78,7 +78,7 @@ Plan requirements:
 - State the precision baseline: compare W4A8 against a same-precision reference if available; comparing quantized vs BF16 requires quantization-aware tolerances. Do not force BF16-level `1e-5` thresholds on quantized outputs
 - Define tolerances for G2/G3 (max abs/rel, cosine, top-k match) and lock them in `ENDSTATE.md` before running G2; prefer at least two independent sources where feasible
 - Record source versions/commits/hardware and how to reproduce; store golden artifacts under `<run_id>/reference/` or `trials/...`
-- If no independent numerical reference is available: mark `reference: unavailable` / `G2 unverifiable` and record the gap; this does **not** block S2 ADAPT or bringing the model up for G1/G3/G4. Resolve it before relying on G2 as a correctness verdict (provide an independent reference or record explicit user acceptance of `G2 unverifiable`); never fake a pass.
+- If no independent numerical reference is available: mark `reference: unavailable` / `G2 unverifiable` and record the gap; this does **not** block S2 ADAPT or bringing the model up for G1/G3/G4, or S4 performance measurement. Resolve it before relying on G2 as a correctness verdict (provide an independent reference or record explicit user acceptance of `G2 unverifiable`); never fake a pass.
 
 ## 4. Exit checklist
 
