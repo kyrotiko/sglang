@@ -86,15 +86,24 @@ Use the established roofline methodology (extended for distributed LLM inference
    - Record sustained power/frequency; use measured clocks under load.
 3. **Compose the bound** (report low/expected/high, not one magic point):
    - Roofline: `T_phase >= max(T_compute, T_memory, T_comm, T_host_launch) + T_serial_unavoidable`.
-   - Compute `T_comp = FLOPs / effective_compute_rate`, `T_mem = compulsory_bytes / effective_HBM_rate`, `T_comm` from volume/latency and dependency barriers, `T_host` from unavoidable launches; add dependency/critical-path serial phases that cannot overlap (including MoE dispatch/combine barriers, collectives, launch gaps).
-   - Report both **optimistic graph-level overlap** (lower bound on latency / upper bound on throughput) and **realistic dependency-aware expected** (primary target); conservative high bound uses pessimistic/no cross-stage overlap and measured lower percentiles. State assumptions and uncertainty.
-   - L0 uses nominal spec peaks as sanity only. L1 uses calibrated attainable roofs. Current-operator sum is diagnostic/L2 only, never L1.
+   - Compute `T_comp = FLOPs / effective_compute_rate`, `T_mem = compulsory_bytes / effective_HBM_rate`, `T_comm` from volume/latency and dependency barriers; `T_host` only from a measured host/launch floor (or graph-replay floor), not from guessed submission counts. Add dependency/critical-path serial phases that cannot overlap (including measured MoE dispatch/combine barriers, collectives, launch gaps).
+   - Report **low/expected/high only from measured/derived bounds**. If a term is unmeasured, keep it out of L1 and list it as a separate software-overhead scenario/gap; do not invent a midpoint coefficient to make the expected number. If only an optimistic and conservative bound exist, output the interval rather than a fabricated point estimate.
+   - L0 uses nominal spec peaks as sanity only. L1 uses calibrated attainable roofs + measured unavoidable comm/serialization floors. Current-operator sum is diagnostic/L2 only, never L1.
 4. **Sanity check against observed baseline (optional, non-blocking)**:
    - Compare `T_observed` with L1 bounds. If observed is faster than the modeled ceiling, fix the model/calibration. If observed is slower, the gap is optimization headroom for S5; trace/profile is optional diagnostic evidence, not a gate on producing the ceiling. Do not chase trace perturbation thresholds or optimize in S4.
 5. **Always produce a numeric ceiling and optimization target**:
    - Write `L1` numeric `low/expected/high` in both latency (e.g. TPOT/TTFT ms) and throughput/token-rate for the locked metric workload in `PERF_CEILING.md`/`ENDSTATE.md`.
    - If mandatory coverage is incomplete, still compute the best numeric **provisional** L1 range from available measured roofs + documented assumptions/uncertainty and mark `admission_tier: provisional` with gaps; do not leave the ceiling `null` just because a trace or full oracle is missing. Only use `unavailable` when even a provisional demand/roof calculation is impossible, and record why.
    - With default `target_ratio=0.8`, lock a numeric optimization target: for throughput metric `target = target_ratio × L1_expected_throughput`; for latency metric `target_latency = L1_expected_latency / target_ratio` (state which convention). Ask the user only for an explicit KPI/SLO override; otherwise default 0.8× L1 expected is the optimization target for S5. S4 does not start optimization.
+
+### Hardware ceiling vs uncalibrated software-overhead scenarios
+
+Keep the L1 hardware ceiling separate from software-implementation scenarios:
+
+- **L1 hardware ceiling includes only measurable hardware/physics terms**: compulsory compute (measured attainable roofs per dtype/ABI), compulsory memory bytes (measured attainable HBM bandwidth), unavoidable algorithmic communication lower bound at the fixed topology (measured HCCL latency/BW at target sizes), and measured unavoidable dependency/serialization floors. All coefficients must be measured or derived from the model's compulsory work; record provenance.
+- **Do not put unmeasured guesses in L1**: assumed kernel/API submission counts, guessed fusion factors (e.g. "0.5 exposure"), uncalibrated Vector/exp/compare rates, and current implementation's launch/collective counts belong to **S5 software-overhead diagnostics / L2 practical scenarios**, not the hardware ceiling. Never let a guessed host-launch count or arbitrary overlap fraction dominate the L1 number or drive the optimization target.
+- If a host/launch floor is measured directly for the actual execution mode (or graph-replay floor), include it only as a clearly labeled measured floor; if only a range of implementation scenarios is known, report those separately from the hardware L1.
+- **Clarify the workload regime**: `C=1` decode on TP16 is latency/communication-bound; a single token stream must traverse every layer and collective serially, so its ceiling is not the machine's aggregate serving capacity. If the service goal is 16-card throughput, lock a target concurrency/batching workload (with its TTFT/TPOT SLA) before S4; if it is single-request latency, report TPOT/TTFT ceilings and do not compare them with per-card or aggregate high-concurrency throughput.
 
 ## Modeling inputs (from S1/S2/S3)
 
