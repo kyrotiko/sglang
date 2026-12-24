@@ -173,6 +173,18 @@ Every delegated worker gets: objective, target alias/container, weights path, re
 | Experiment ledger / stop | `mindie exp ...`, `mindie exp journal critic` |
 | KB distill / governance | `mindie kb distill/lint/redact` |
 
+## Reuse existing SGLang repo skills
+
+Before inventing a workflow, inspect `<sglang-repo>/.agents/skills/` and reuse applicable skills; read their `SKILL.md` and record adoption/divergence in the run notes. Treat CUDA/GPU-specific instructions as patterns only—verify commands and tools on Ascend/NPU and keep this skill's own-container/safety rules.
+
+- **Profiling/trace**: `generate-profile` (e2e server profile flow) and `llm-torch-profiler-analysis` (kernel/overlap/fusion triage). For S4 follow `references/performance-ceiling.md` low-overhead/residual rules; validate whether the profiler path works on NPU.
+- **Failure triage**: `sglang-prod-incident-triage` (replay-first server incident triage) and `debug-distributed-hang` (TP/PP/DP/EP hangs, per-rank state divergence); adapt remote/py-spy commands to the target NPU container.
+- **Kernel/operator work**: `kernel-organization` is mandatory when changing kernel APIs/registry/tests; `add-jit-kernel` / `add-sgl-kernel` provide useful test/benchmark/kernel-addition patterns, but their CUDA AOT/JIT instructions are not NPU build instructions—use `sgl-kernel-npu`/AscendC/Triton-Ascend paths for Ascend.
+- **Code/runtime contracts**: `large-class-style`, `env-var-conventions`, `speculative-naming` (mandatory before touching those components), and `sglang-runtime-context` when changing runtime configuration/process-global state.
+- **Tests/CI**: `write-sglang-test` for adding regression tests; `rerun-test` when driving PR CI tiers.
+- **Later feature gates**: `sglang-multi-graph-check` for graph lifetime/replay correctness; `kl-consistency-test` for prefill-vs-decode logprob consistency; `processor-model-parity` when touching the Rust prompt/tokenizer path; `hybrid-cache-checkpoints` only for hybrid recurrent-state models.
+- **Cookbook/docs**: `cookbook-add-model` / `cookbook-migrate-model` when updating a model's cookbook page; keep model-specific guidance aligned with measured results.
+
 ## Resume & failure rules
 
 On start/resume: first re-verify the environment (E0: `mindie --version`/`mindie doctor --json`, `mindie probe <alias>`, container/repo identity) if this is a new session or anything suggests drift; then read `STATE.md` + `CONTEXT.md`, verify live processes/leases/jobs/artifacts match (lease only in shared mode), and resume from the last gate with verified evidence. Treat uncertain remote outcomes as unknown until reconciled (read back files/logs/process). Keep logs/traces on target; pull only summaries. See `references/environment-setup.md` for E0 details and `references/gates.md` for checklists, templates, and triage patterns.
