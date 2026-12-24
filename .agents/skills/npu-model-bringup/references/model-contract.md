@@ -78,12 +78,12 @@ Plan requirements:
 - State the precision baseline: compare W4A8 against a same-precision reference if available; comparing quantized vs BF16 requires quantization-aware tolerances. Do not force BF16-level `1e-5` thresholds on quantized outputs
 - Define tolerances for G2/G3 (max abs/rel, cosine, top-k match) and lock them in `ENDSTATE.md` before running G2; prefer at least two independent sources where feasible
 - Record source versions/commits/hardware and how to reproduce; store golden artifacts under `<run_id>/reference/` or `trials/...`
-- If no independent numerical reference is available: explicitly mark `reference: unavailable` / `G2 unverifiable` and ask the user; do not fake a pass. Adaptation may continue only with this gap recorded and approved scope
+- If no independent numerical reference is available: mark `reference: unavailable` / `G2 unverifiable` and record the gap; this does **not** block S2 ADAPT or bringing the model up for G1/G3/G4. Resolve it before relying on G2 as a correctness verdict (provide an independent reference or record explicit user acceptance of `G2 unverifiable`); never fake a pass.
 
 ## 4. Exit checklist
 
 - [ ] `MODEL_CONTRACT.md` filled; every key field has source + confidence; unknowns/conflicts listed
 - [ ] Adaptation gap list written
-- [ ] `REFERENCES.md` written with at least one independent reference source or explicit `unverifiable` gap + user decision
+- [ ] `REFERENCES.md` written with at least one independent reference source or explicit `unverifiable` gap recorded (user decision may be deferred until before G2 runs; this does not block S2 ADAPT)
 - [ ] G2/G3 reference type, prompts, precision baseline, tolerances (draft/locked in `ENDSTATE.md`) recorded
 - [ ] No claim of model correctness from CPU simulation alone
