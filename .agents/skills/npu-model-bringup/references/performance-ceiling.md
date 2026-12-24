@@ -89,9 +89,26 @@ T_step >= max(T_comp, T_mem, T_comm) + T_serial_unavoidable
 5. **Reconcile with baseline trace/profile**: decompose `T_obs = L_compulsory + Δ_core + Δ_outer` per phase/kernel. If observed beats model, calibration/overlap assumptions are wrong; if model predicts far above observed, look for missed overlap/fusion/cache reuse; update calibration and record residuals.
 6. **Lock target**: write `PERF_CEILING.md` and update `ENDSTATE.md` (metric, workload digest, selected topology, ceiling low/expected/high, admission tier, calibration bundle/hash, target_ratio, target KPI/SLO, update policy). Only then enter S5 CONVERGE.
 
+## Completing a lockable L1 (mandatory coverage)
+
+Do not stop at partial calibration while evidence is collectible in scope. The agent owns measurement, harness fixes, and analysis; only escalate for true external limits (hardware/permission/metrics unavailable) or a user decision (explicit KPI/SLO/target or accepting a provisional target).
+
+A **lockable L1** (e.g. `admission_tier: calibrated_l1`) requires all of the following; otherwise report `ceiling: provisional` and keep `L1_full_expected=null` rather than inventing a denominator:
+
+1. **Topology/workload locked**: use all available NPU devices by default (unless the user explicitly restricts the count), with workload digest, metric, precision/quant, and hardware/software snapshot recorded.
+2. **Complete per-family microbenchmark coverage**: run real target shapes/dtypes/layouts/quant ABIs on the target container for every mandatory family used by the model path: dense projections/router/lm_head, routed W4/W8 grouped matmul, dense/shared FFN, sparse attention prefill/decode, indexer score/top-k, paged-KV read/write, norm/RoPE/residual, OAI activation, host launch/sync, and actual TP/EP collectives at real message sizes. Cover both rank and shape variants; no universal-GEMM-only substitution. If an op family is genuinely inapplicable, record why and its byte/compute model instead of silently omitting it.
+3. **Cold-footprint and routing accounting**: record actual expert routing histogram/active-expert distribution, padding/capacity factor, per-layer byte ledger (active weights + KV/state + activations + workspace), and measured cache/L2 behavior (HBM bandwidth with working set > L2). Do this in a lightweight separate trial, not under full profiler overhead.
+4. **Communication accounting**: measure HCCL actual latency and bandwidth for TP/EP collectives at target sizes; record the real count of allreduce/allgather/etc. from trace and reconcile with the model. Do not use an isolated peak or instantaneous counter as application bandwidth.
+5. **Low-overhead trace and residual closure**: run profiling in a separate trial from the baseline, measure and record profiler overhead, and never use a profiler-inflated step as the baseline denominator. Capture per-phase timings (attention/indexer/MoE dispatch/grouped-matmul/combine/dense/shared/norm/RoPE/lm_head/collective/host gap), pre-register a residual tolerance before looking at results (e.g. `|residual| <= 10%` of unprofiled step, or an explicitly justified tolerance), and reconcile `T_obs = L_compulsory + Δ_core + Δ_outer`. If residual exceeds tolerance, fix missing coverage/assumptions and remeasure; do not silently accept unexplained gaps.
+6. **Power/frequency/thermal**: record a sustained-load power/frequency snapshot (`npu-smi`/telemetry) so nominal peaks are not mistaken for sustained silicon behavior.
+7. **L2 oracle (best known implementations)**: benchmark alternative existing implementations for each major family at the same target shapes and compose the best-known schedule; if no alternatives/unavailable, explicitly record `L2: unavailable` with evidence. L2 is useful for headroom assessment but must not be fabricated; L1 is the primary stop denominator.
+8. **Lock only when complete**: update `PERF_CEILING.md` and `ENDSTATE.md` with ceiling low/expected/high, calibration bundle/hash, coverage matrix, residual, admission tier, `target_ratio`, and target KPI/SLO (or explicit user provisional decision). If no explicit target/SLO is supplied, keep `target_kpi_slo=null` and ask the user at lock time; never infer a target from the observed throughput.
+
+**Permission to stop:** missing microbench coverage, layout/ABI harness failures, or incomplete trace decomposition are fixable calibration work—continue adapting the measurement harness and retrying. Only mark `provisional/unavailable` after documenting what was attempted and why it cannot be completed in scope, or when the user accepts provisional.
+
 ## If ceiling cannot be established
 
-If reference/ops/calibration/sim are insufficient:
+If reference/ops/calibration/sim are insufficient after attempting the mandatory coverage above:
 
 - mark `ceiling: provisional | unavailable` with exact missing evidence
 - ask the user for an explicit target (e.g. SLO/KPI or accepted provisional ceiling); record decision in `ENDSTATE.md`/`STATE.md`
@@ -101,6 +118,9 @@ If reference/ops/calibration/sim are insufficient:
 
 - [ ] Workload/precision/topology/SKU/software snapshot and baseline KPI locked
 - [ ] L0/L1/L2 ceiling estimates (or explicit unavailable/provisional gap) recorded with formulas/inputs
+- [ ] Mandatory per-family microbench, cold-routing/byte ledger, collective/launch coverage and coverage matrix stored with hashes (or explicit justified gaps)
+- [ ] Low-overhead trace separated from baseline; profiler overhead measured; residuals reconciled against pre-registered tolerance
+- [ ] Power/frequency snapshot recorded; L2 alternatives benchmarked or explicitly marked unavailable
 - [ ] Microbench/calibration evidence and hashes stored; admission tier recorded
 - [ ] Trace reconciliation done; residuals recorded in `PERF_CEILING.md`, baseline gap decomposition (`L_compulsory`/`Δ_core`/`Δ_outer`) recorded in `BOTTLENECKS.md`
-- [ ] `PERF_CEILING.md` + `ENDSTATE.md` target/ceiling/`target_ratio` locked before S5 starts
+- [ ] `PERF_CEILING.md` + `ENDSTATE.md` target/ceiling/`target_ratio` locked before S5 starts (or user-recorded provisional decision)
