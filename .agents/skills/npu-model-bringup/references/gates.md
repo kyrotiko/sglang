@@ -138,8 +138,9 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - machine: <IP> (hostname=<hostname>, host_tz=<tz>, container_tz=<tz>)
 - container: <name> image_id=<digest> image_labels=<...> mounts=<...>
 - repo: <path> commit=<sha> dirty=<yes/no> dirty_diff_sha=<...>
-- knowledge_repo: <path> commit=<sha> (cannbot-knowledge, default ref master)
-- sglang_kb_repo: <path> commit=<sha> (pengpengR/sglang-kb, default ref main)
+- KB_ROOT: <Codex/coordinator-local knowledge root>
+- knowledge_repo: <path> commit=<sha> (cannbot-knowledge, default ref master; Codex-local clone)
+- sglang_kb_repo: <path> commit=<sha> (pengpengR/sglang-kb, default ref main; Codex-local clone)
 - ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
 - operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
 - knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>

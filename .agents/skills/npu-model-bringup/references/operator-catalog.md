@@ -14,13 +14,13 @@ For each operation record: shape/layout/dtype, quantization semantics/scales, SK
 
 ### 2. Query sources (search before implementing)
 
-- **Cloned `cannbot-knowledge`** (search as a repo; record commit):
+- **Codex-local cloned `cannbot-knowledge`** (path from `KB_ROOT` in `CONTEXT.md`; search as a repo; record commit):
   - `knowledge/model/inference/apis/sgl_kernel_npu/` — SGLang NPU op/API cards (layout/dtype/SKU/ABI notes)
   - `knowledge/ops/{ascendc,pypto,tilelang,triton,catlass,catlass-dsl,cannbotdsl,shared}/` — operator-development references
   - `knowledge/model/inference/**/sglang*` — kernel integration workflow, quant/attention/MoE/sparse/communication cards
   - `recipes/`, `evals/*sglang*`
-  - command: `git -C <repos>/cannbot-knowledge grep -n "<op/term>"` (or `git ls-files` + `grep`; containers may lack `rg`)
-- **Cloned `sglang-kb`** (search `wiki/index.md` + `git grep`):
+  - command: `git -C <codex_kb_root>/cannbot-knowledge grep -n "<op/term>"` (or `git ls-files` + `grep`; containers may lack `rg`)
+- **Codex-local cloned `sglang-kb`** (path from `KB_ROOT` in `CONTEXT.md`; search `wiki/index.md` + `git grep`):
   - `wiki/算子与编译/`: SGLang 昇腾算子开发与优化, `SGL-Kernel-NPU-仓库入口.md`, `CANNbot-知识库算子索引.md`, `Triton-Ascend-官方文档索引.md`, GPU MoE/kernel notes
   - `wiki/运行环境/` and `wiki/推理服务/`: NPU supports/params/quant/model support matrix/performance & accuracy evaluation/deployment recipes
 - **Cloned `sgl-kernel-npu`**:

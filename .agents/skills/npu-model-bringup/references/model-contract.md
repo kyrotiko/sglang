@@ -27,7 +27,7 @@ Read-only from the user-specified weights directory; never execute arbitrary cus
 
 - SGLang main checkout: `python/sglang/srt/models/`, `docs/cookbook/...`, `python/sglang/cli/_commands/` configs, server args/flags, attention backend selection, quant config/loader, spec-decode/parser flags
 - Kernel repo `sgl-kernel-npu`: operator/API contract and build/loader paths
-- CANN knowledge base `cannbot-knowledge`: **search the cloned git repo as a codebase**, do not stop at its README/index. Use `git -C <repo> grep -n` (or `rg`/`grep` if `git grep` unavailable) for the model name/architecture/quant/feature terms across:
+- CANN knowledge base `cannbot-knowledge` (Codex-local clone, path from `KB_ROOT` in `CONTEXT.md`): **search the cloned git repo as a codebase**, do not stop at its README/index. Use `git -C <repo> grep -n` (or `rg`/`grep` if `git grep` unavailable) for the model name/architecture/quant/feature terms across:
   - `knowledge/model/inference/concepts/**` and `concepts/frameworks/`
   - `knowledge/model/inference/guides/{integration,deployment,models,testing,optimization}/sglang_ascend*/`
   - `knowledge/model/inference/guides/sglang_ascend*/`
