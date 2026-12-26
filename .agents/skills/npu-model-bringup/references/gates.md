@@ -142,6 +142,9 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - knowledge_repo: <path> commit=<sha> (cannbot-knowledge, default ref master; Codex-local clone)
 - sglang_kb_repo: <path> commit=<sha> (pengpengR/sglang-kb, default ref main; Codex-local clone)
 - ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
+- aisbench_benchmark: <path> commit=<sha> cli_verified=<yes/no>
+- aisbench_auto_tools_prefix: <path> commit=<sha> config_sha256=<sha> cli_verified=<yes/no>
+- benchmark_contract: P-only=output_len1/no-prefix; D-only=prefix_cache 100% + prefix_test + radix cache; separate results required
 - operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
 - knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
 - knowledge_search: <terms + matching card paths recorded in MODEL_CONTRACT/CONTEXT; knowledge_gap if absent>
